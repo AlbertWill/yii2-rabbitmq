@@ -12,14 +12,15 @@ RabbitMQ Extension for Yii2
 
 use app\components\TestConsumer;
 use mikemadisonweb\rabbitmq\Configuration;
-use PhpAmqpLib\Connection\AMQPLazyConnection;
-use PhpAmqpLib\Connection\AMQPSSLConnection;
+use mikemadisonweb\rabbitmq\components\NamedConnection;
+use mikemadisonweb\rabbitmq\components\NamedSSLConnection;
 
 return [
     'class' => Configuration::class,
     'connections' => [
         [
-            'type' => $_ENV['RABBITMQ_SSL'] ? AMQPSSLConnection::class : AMQPLazyConnection::class,
+            // 这两个类声明了扩展用来标识连接的 $name 属性；用 php-amqplib 的原始类会在 PHP 8.2 起产生动态属性弃用提示
+            'type' => $_ENV['RABBITMQ_SSL'] ? NamedSSLConnection::class : NamedConnection::class,
             'host' => $_ENV['RABBITMQ_HOST'],
             'port' => $_ENV['RABBITMQ_PORT'],
             'user' => $_ENV['RABBITMQ_USER'],

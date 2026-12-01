@@ -63,37 +63,53 @@ php phpunit.phar tests/components/semaphore/IntegrationSemaphoreTest.php --confi
 - **功能**：测试 IncrSemaphore 的真实并发获取
 - **场景**：10 个并发请求，limit=5，验证只有 5 个成功
 
-### 2. testHashSemaphoreRealConcurrentAcquire
-- **功能**：测试 HashSemaphore 的真实并发获取
-- **场景**：10 个并发请求，limit=5，验证只有 5 个成功
-
-### 3. testRealAcquireReleaseAcquireFlow
+### 2. testRealAcquireReleaseAcquireFlow
 - **功能**：测试获取-释放-再获取的完整流程
 - **场景**：获取 → 释放 → 再次获取
 
-### 4. testRealAcquireUntilLimitThenReleaseAndAcquire
-- **功能**：测试达到 limit 后释放，其他实例可以获取
+### 3. testRealAcquireUntilLimitThenReleaseAndAcquire
+- **功能**：测试达到 limit 后释放，其他实例可以获取（ZsetSemaphore）
 - **场景**：达到 limit → 释放 → 新实例可以获取
 
-### 5. testRealMultipleAcquireReleaseCycles
+### 4. testRealMultipleAcquireReleaseCycles
 - **功能**：测试多次获取和释放的循环
 - **场景**：执行 10 次获取-释放循环
 
-### 6. testRealHeartbeat
+### 5. testRealHeartbeat
 - **功能**：测试 heartbeat 续期功能
 - **场景**：获取后检查 TTL，执行 heartbeat，验证 TTL 被刷新
 
-### 7. testRealAcquireWait
+### 6. testRealAcquireWait
 - **功能**：测试 acquire_wait 功能
 - **场景**：达到 limit 后，使用 acquire_wait 等待获取
 
-### 8. testRealAcquireReleaseWithLimitOne
-- **功能**：测试边界情况：limit = 1
+### 7. testRealAcquireReleaseWithLimitOne
+- **功能**：测试边界情况：limit = 1（ZsetSemaphore）
 - **场景**：limit=1 时的获取和释放
 
-### 9. testRealConcurrentAcquireWithStatistics
-- **功能**：测试并发场景并输出统计信息
+### 8. testRealConcurrentAcquireWithStatistics
+- **功能**：测试并发场景并输出统计信息（ZsetSemaphore）
 - **场景**：20 个并发请求，limit=5，输出详细的统计信息
+
+### 9. testZsetSemaphoreRealAcquireReleaseHeartbeat
+- **功能**：测试 ZsetSemaphore 基础流转
+- **场景**：acquire 后 zset 含本进程 token → heartbeat 刷新 score → release 后清空并删 key
+
+### 10. testZsetSemaphoreCrashedTokenAutoRecycled
+- **功能**：测试 ZsetSemaphore 核心特性：崩溃（未 release）的 token 过期后自动回收
+- **场景**：limit=1，A 获取后崩溃，ttl 过期后 B 成功获取且 zset 只含 B 的 token
+
+### 11. testZsetSemaphoreMigratesLegacySetKey
+- **功能**：测试对旧版实现（已删除的 HashSemaphore）遗留 SET 类型 key 的自动迁移
+- **场景**：SADD 造旧 SET key → acquire → key 类型变为 zset、旧 token 不残留
+
+### 12. testZsetSemaphoreKeyExpirySafetyNet
+- **功能**：测试全挂死兜底：所有进程崩溃后 key 经 EXPIRE ttl*2 自动删除
+- **场景**：ttl=1 获取后不心跳不释放，等待超过 ttl*2 后 key 不存在
+
+### 13. testZsetSemaphoreLimitEnforcementReal
+- **功能**：测试 ZsetSemaphore 真实 limit 强制，以及持有者重复 acquire 的幂等性
+- **场景**：占满 limit 后拒绝，释放后可再获取；集合满时持有者重复 acquire 幂等成功且不突破 limit
 
 ## 注意事项
 

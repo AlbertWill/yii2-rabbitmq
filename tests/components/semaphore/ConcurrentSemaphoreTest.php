@@ -2,8 +2,8 @@
 
 namespace mikemadisonweb\rabbitmq\tests\components\semaphore;
 
-use mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore;
 use mikemadisonweb\rabbitmq\components\semaphore\IncrSemaphore;
+use mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore;
 use mikemadisonweb\rabbitmq\tests\TestCase;
 use yii\redis\Connection;
 
@@ -41,9 +41,9 @@ class ConcurrentSemaphoreTest extends TestCase
         return new IncrSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
     }
 
-    private function createHashSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 60): HashSemaphore
+    private function createZsetSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 60): ZsetSemaphore
     {
-        return new HashSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
+        return new ZsetSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
     }
 
     /**
@@ -99,57 +99,6 @@ class ConcurrentSemaphoreTest extends TestCase
     }
 
     /**
-     * 测试多个 HashSemaphore 实例同时获取（模拟并发场景）
-     * 
-     * 注意：这是通过 mock 模拟的并发场景，不是真正的并发测试
-     */
-    public function testHashSemaphoreConcurrentAcquire()
-    {
-        $redis = $this->createRedisMock();
-        $limit = 5;
-        $concurrentCount = 10; // 模拟 10 个并发请求
-        
-        // 模拟并发场景：前 5 个成功，后 5 个失败
-        $returnValues = array_merge(
-            array_fill(0, $limit, 1),      // 前 5 次返回成功
-            array_fill(0, $concurrentCount - $limit, 0) // 后 5 次返回失败
-        );
-        
-        $redis->expects($this->exactly($concurrentCount))
-            ->method('__call')
-            ->with('eval', $this->anything())
-            ->willReturnOnConsecutiveCalls(...$returnValues);
-
-        $semaphores = [];
-        $results = [];
-        
-        // 创建多个 semaphore 实例（每个实例有唯一的 token）
-        for ($i = 0; $i < $concurrentCount; $i++) {
-            $semaphores[] = $this->createHashSemaphore($redis, 'test:key', $limit, 600);
-        }
-        
-        // 顺序执行 acquire（在实际并发场景中，这些操作会同时发生）
-        for ($i = 0; $i < $concurrentCount; $i++) {
-            $results[] = $semaphores[$i]->acquire();
-        }
-        
-        // 验证：前 limit 个应该成功，后面的应该失败
-        $successCount = 0;
-        $failCount = 0;
-        for ($i = 0; $i < $concurrentCount; $i++) {
-            if ($results[$i]) {
-                $successCount++;
-                $this->assertLessThanOrEqual($limit, $successCount, "成功数量不应超过 limit");
-            } else {
-                $failCount++;
-            }
-        }
-        
-        $this->assertEquals($limit, $successCount, "应该有 {$limit} 个成功获取");
-        $this->assertEquals($concurrentCount - $limit, $failCount, "应该有 " . ($concurrentCount - $limit) . " 个失败");
-    }
-
-    /**
      * 测试并发场景：达到 limit 后释放，其他实例可以获取
      * 
      * 模拟场景：
@@ -175,7 +124,7 @@ class ConcurrentSemaphoreTest extends TestCase
 
         $semaphores = [];
         for ($i = 0; $i < $totalInstances; $i++) {
-            $semaphores[] = $this->createHashSemaphore($redis, 'test:key', $limit, 600);
+            $semaphores[] = $this->createZsetSemaphore($redis, 'test:key', $limit, 600);
         }
         
         // 前 3 个获取成功
@@ -219,7 +168,7 @@ class ConcurrentSemaphoreTest extends TestCase
         // 第一轮：获取
         $semaphores1 = [];
         for ($i = 0; $i < $acquiredCount; $i++) {
-            $semaphores1[] = $this->createHashSemaphore($redis, 'test:key', $limit, 600);
+            $semaphores1[] = $this->createZsetSemaphore($redis, 'test:key', $limit, 600);
             $result = $semaphores1[$i]->acquire();
             $this->assertTrue($result, "第 " . ($i + 1) . " 个实例应该成功获取");
         }
@@ -232,7 +181,7 @@ class ConcurrentSemaphoreTest extends TestCase
         // 第二轮：重新获取
         $semaphores2 = [];
         for ($i = 0; $i < $acquiredCount; $i++) {
-            $semaphores2[] = $this->createHashSemaphore($redis, 'test:key', $limit, 600);
+            $semaphores2[] = $this->createZsetSemaphore($redis, 'test:key', $limit, 600);
             $result = $semaphores2[$i]->acquire();
             $this->assertTrue($result, "释放后，第 " . ($i + 1) . " 个新实例应该可以获取");
         }

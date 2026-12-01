@@ -316,7 +316,7 @@ class DependencyInjection implements BootstrapInterface
         $type = $consumerSemaphoreConfig['type'] ?? $globalSemaphoreConfig['type'] ?? null;
         $limit = $consumerSemaphoreConfig['limit'] ?? $globalSemaphoreConfig['limit'] ?? -1;
         $ttl = $consumerSemaphoreConfig['ttl'] ?? $globalSemaphoreConfig['ttl'] ?? 300;
-        $acquireSleep = $consumerSemaphoreConfig['acquire_sleep'] ?? $globalSemaphoreConfig['acquire_sleep'] ?? 60;
+        $acquireSleep = $consumerSemaphoreConfig['acquire_sleep'] ?? $globalSemaphoreConfig['acquire_sleep'] ?? 30;
         // redis_component_name 只能从全局配置获取
         $redisComponentName = $globalSemaphoreConfig['redis_component_name'] ?? null;
 

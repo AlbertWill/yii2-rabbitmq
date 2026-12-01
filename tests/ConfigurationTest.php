@@ -123,7 +123,53 @@ class ConfigurationTest extends TestCase
             ['Consumer semaphore acquire_sleep is not a positive integer', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['acquire_sleep' => -1]]]]), InvalidConfigException::class],
             ['Consumer semaphore acquire_sleep is not a positive integer (zero)', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['acquire_sleep' => 0]]]]), InvalidConfigException::class],
             ['Consumer semaphore acquire_sleep is not an integer', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['acquire_sleep' => 'not_int']]]]), InvalidConfigException::class],
+            ['SSL connection type must be AMQPSSLConnection', array_merge($required, ['connections' => [['host' => 'localhost', 'ssl_context' => ['verify_peer' => true], 'type' => \mikemadisonweb\rabbitmq\components\NamedConnection::class]]]), InvalidConfigException::class],
+            ['SSL connection type must be set', array_merge($required, ['connections' => [['host' => 'localhost', 'ssl_context' => ['verify_peer' => true]]]]), InvalidConfigException::class],
         ];
+    }
+
+    /**
+     * 默认连接类型是声明了 $name 属性的延迟连接（PHP 8.2 起不允许动态属性）
+     */
+    public function testDefaultConnectionType()
+    {
+        $this->mockApplication([
+            'components' => [
+                'rabbitmq' => [
+                    'class' => Configuration::class,
+                    'connections' => [
+                        [
+                            'host' => 'localhost',
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $config = \Yii::$app->rabbitmq->getConfig();
+        $this->assertSame(\mikemadisonweb\rabbitmq\components\NamedConnection::class, $config->connections[0]['type']);
+    }
+
+    /**
+     * ssl_context 非空时，连接类型可以是 AMQPSSLConnection 或它的子类（如 NamedSSLConnection）
+     */
+    public function testSslConnectionTypeMayBeSubclass()
+    {
+        $this->mockApplication([
+            'components' => [
+                'rabbitmq' => [
+                    'class' => Configuration::class,
+                    'connections' => [
+                        [
+                            'host' => 'localhost',
+                            'ssl_context' => ['verify_peer' => true],
+                            'type' => \mikemadisonweb\rabbitmq\components\NamedSSLConnection::class,
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $config = \Yii::$app->rabbitmq->getConfig();
+        $this->assertInstanceOf(Configuration::class, $config);
     }
 
     public function testValidSemaphoreConfig()
@@ -138,7 +184,7 @@ class ConfigurationTest extends TestCase
                         ],
                     ],
                     'semaphore' => [
-                        'type' => \mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore::class,
+                        'type' => \mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore::class,
                         'redis_component_name' => 'redis',
                         'limit' => 10,
                         'ttl' => 300,
@@ -149,7 +195,7 @@ class ConfigurationTest extends TestCase
         ]);
         $config = \Yii::$app->rabbitmq->getConfig();
         $this->assertInstanceOf(Configuration::class, $config);
-        $this->assertEquals(\mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore::class, $config->semaphore['type']);
+        $this->assertEquals(\mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore::class, $config->semaphore['type']);
         $this->assertEquals('redis', $config->semaphore['redis_component_name']);
         $this->assertEquals(10, $config->semaphore['limit']);
         $this->assertEquals(300, $config->semaphore['ttl']);

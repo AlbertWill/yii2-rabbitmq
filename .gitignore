@@ -21,3 +21,6 @@ phpunit.phar
 
 # 测试配置文件（包含敏感信息）
 tests/config.local.php
+
+# 本机的验证环境（含镜像地址和账号密码），不提交
+docker/

@@ -272,8 +272,9 @@ class Consumer extends BaseRabbitMQ
      * Consume designated number of messages (0 means infinite)
      *
      * 信号量生命周期说明：
-     * - 信号量在消费者启动时（setup() 之后）获取，在整个消费生命周期内保持
-     * - 只在消费者进程真正停止前释放：stopDaemon()（信号触发）、循环正常退出（finally 块）
+     * - 信号量在消费者启动时获取（先于 setup()），在整个消费生命周期内保持
+     * - 只在消费者进程真正停止前释放：stopDaemon()（信号触发）、循环退出（finally 块）
+     * - setup() 也在 finally 的保护范围内：连接 MQ、声明拓扑、订阅任一步失败，都先释放信号量再把异常抛出
      * - 通过 semaphoreAcquired 标志避免重复释放
      * - 在 wait() 正常返回或超时后调用 heartbeat() 刷新信号量 TTL，防止长时间无消息时信号量过期
      * - restartDaemon() 重启消费时保持信号量（不释放也不重新获取）
@@ -295,10 +296,12 @@ class Consumer extends BaseRabbitMQ
             return ExitCode::OK;
         }
 
-        // 获取信号量成功，注册消费者
-        $this->setup();
-
         try {
+            // 获取信号量成功，注册消费者。
+            // 必须放在 try 里：连接 MQ、声明拓扑、订阅任一步失败时，由 finally 释放信号量后再抛出异常，
+            // 否则名额会被已经退出的进程占到 ttl 过期，等待名额的进程这段时间内启动不了
+            $this->setup();
+
             while (count($this->getChannel()->callbacks)) {
 
                 if ($this->maybeStopConsumer()) {
@@ -321,7 +324,7 @@ class Consumer extends BaseRabbitMQ
 
             }
         } finally {
-            // 循环退出时统一释放信号量（通过检查 semaphoreAcquired 避免重复释放）
+            // 离开 try 时统一释放信号量：循环结束，或上面的 setup() 失败（通过检查 semaphoreAcquired 避免重复释放）
             $this->releaseSemaphore();
         }
 

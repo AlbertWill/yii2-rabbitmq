@@ -5,9 +5,9 @@ namespace mikemadisonweb\rabbitmq\tests;
 use mikemadisonweb\rabbitmq\components\{
     Consumer, ConsumerInterface, Logger, Producer, Routing
 };
-use mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore;
-use mikemadisonweb\rabbitmq\components\semaphore\IncrSemaphore;
 use mikemadisonweb\rabbitmq\components\semaphore\Semaphore;
+use mikemadisonweb\rabbitmq\components\semaphore\IncrSemaphore;
+use mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore;
 use mikemadisonweb\rabbitmq\Configuration;
 use mikemadisonweb\rabbitmq\controllers\RabbitMQController;
 use mikemadisonweb\rabbitmq\exceptions\InvalidConfigException;
@@ -313,7 +313,7 @@ class DependencyInjectionTest extends TestCase
                         ]
                     ],
                     'semaphore' => [
-                        'type' => HashSemaphore::class,
+                        'type' => ZsetSemaphore::class,
                         'redis_component_name' => 'redis',
                         'limit' => 10,
                         'ttl' => 300,
@@ -339,7 +339,7 @@ class DependencyInjectionTest extends TestCase
         // 验证 semaphore 已注入
         $semaphore = $this->getInaccessibleProperty($consumer, 'semaphore');
         $this->assertInstanceOf(Semaphore::class, $semaphore);
-        $this->assertInstanceOf(HashSemaphore::class, $semaphore);
+        $this->assertInstanceOf(ZsetSemaphore::class, $semaphore);
         
         // 验证配置合并：limit 使用 consumer 配置，其他使用全局配置
         $this->assertEquals(5, $this->getInaccessibleProperty($semaphore, 'limit'));
@@ -373,7 +373,7 @@ class DependencyInjectionTest extends TestCase
                         ]
                     ],
                     'semaphore' => [
-                        'type' => HashSemaphore::class,
+                        'type' => ZsetSemaphore::class,
                         'redis_component_name' => 'redis',
                         'limit' => 0, // limit <= 0，不使用信号量
                     ],
@@ -426,7 +426,7 @@ class DependencyInjectionTest extends TestCase
                         ]
                     ],
                     'semaphore' => [
-                        'type' => HashSemaphore::class,
+                        'type' => ZsetSemaphore::class,
                         'redis_component_name' => 'redis',
                         'limit' => 10,
                         'ttl' => 300,
@@ -459,6 +459,71 @@ class DependencyInjectionTest extends TestCase
         $this->assertEquals(60, $this->getInaccessibleProperty($semaphore, 'acquireSleep')); // 使用全局配置
     }
 
+    /**
+     * 省略 type 时默认使用 ZsetSemaphore（Configuration::DEFAULTS 的默认实现）
+     */
+    public function testBootstrapConsumerSemaphoreDefaultsToZsetSemaphore()
+    {
+        $consumerName = 'test-consumer';
+        $queueName = 'test-queue';
+        $callbackName = 'CallbackMock';
+        $callback = $this->getMockBuilder(ConsumerInterface::class)
+            ->setMockClassName($callbackName)
+            ->setMethods(['execute'])
+            ->getMock();
+
+        // 创建 Redis mock
+        $redis = $this->createMock(Connection::class);
+
+        $this->loadExtension([
+            'id' => 'testapp',
+            'components' => [
+                'redis' => $redis,
+                'rabbitmq' => [
+                    'class' => Configuration::class,
+                    'connections' => [
+                        [
+                            'host' => 'unreal',
+                        ],
+                    ],
+                    'queues' => [
+                        [
+                            'name' => $queueName,
+                        ]
+                    ],
+                    'semaphore' => [
+                        // 不配置 type，验证默认值
+                        'redis_component_name' => 'redis',
+                        'limit' => 10,
+                    ],
+                    'consumers' => [
+                        [
+                            'name' => $consumerName,
+                            'callbacks' => [
+                                $queueName => $callbackName,
+                            ],
+                            'semaphore' => [
+                                'limit' => 5, // Consumer 特定配置覆盖全局配置
+                            ],
+                        ]
+                    ],
+                ],
+            ],
+        ]);
+        $consumer = \Yii::$container->get(sprintf(Configuration::CONSUMER_SERVICE_NAME, $consumerName));
+        $this->assertInstanceOf(Consumer::class, $consumer);
+
+        // 验证默认实现为 ZsetSemaphore
+        $semaphore = $this->getInaccessibleProperty($consumer, 'semaphore');
+        $this->assertInstanceOf(Semaphore::class, $semaphore);
+        $this->assertInstanceOf(ZsetSemaphore::class, $semaphore);
+
+        // 验证配置合并：limit 使用 consumer 配置，ttl/acquire_sleep 回退 DEFAULTS
+        $this->assertEquals(5, $this->getInaccessibleProperty($semaphore, 'limit'));
+        $this->assertEquals(300, $this->getInaccessibleProperty($semaphore, 'ttl'));
+        $this->assertEquals(30, $this->getInaccessibleProperty($semaphore, 'acquireSleep'));
+    }
+
     public function testBootstrapConsumerSemaphoreRedisComponentMissing()
     {
         $consumerName = 'test-consumer';
@@ -485,7 +550,7 @@ class DependencyInjectionTest extends TestCase
                         ]
                     ],
                     'semaphore' => [
-                        'type' => HashSemaphore::class,
+                        'type' => ZsetSemaphore::class,
                         'redis_component_name' => 'redis',
                         'limit' => 10,
                     ],

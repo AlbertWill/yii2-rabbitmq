@@ -3,13 +3,13 @@
 namespace mikemadisonweb\rabbitmq;
 
 use mikemadisonweb\rabbitmq\components\Consumer;
+use mikemadisonweb\rabbitmq\components\NamedConnection;
 use mikemadisonweb\rabbitmq\components\Producer;
 use mikemadisonweb\rabbitmq\components\Routing;
-use mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore;
 use mikemadisonweb\rabbitmq\components\semaphore\Semaphore;
+use mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore;
 use mikemadisonweb\rabbitmq\exceptions\InvalidConfigException;
 use PhpAmqpLib\Connection\AbstractConnection;
-use PhpAmqpLib\Connection\AMQPLazyConnection;
 use PhpAmqpLib\Connection\AMQPSSLConnection;
 use Yii;
 use yii\base\Component;
@@ -35,7 +35,8 @@ class Configuration extends Component
         'connections' => [
             [
                 'name' => self::DEFAULT_CONNECTION_NAME,
-                'type' => AMQPLazyConnection::class,
+                // 声明了 $name 属性的 AMQPLazyConnection 子类，见 NamedConnection
+                'type' => NamedConnection::class,
                 'url' => null,
                 'host' => null,
                 'port' => 5672,
@@ -132,7 +133,7 @@ class Configuration extends Component
             'system_memory' => false,
         ],
         'semaphore' => [//默认信号量配置
-            'type'=>HashSemaphore::class,
+            'type'=>ZsetSemaphore::class,
             'redis_component_name'=>'redis',
             'limit'=>-1,//默认值-1代表不使用信号量控制
             'ttl'=>300,//默认值300秒
@@ -344,7 +345,9 @@ class Configuration extends Component
             if (!empty($connection['ssl_context']) && empty($connection['type'])) {
                 throw new InvalidConfigException('If you are using a ssl connection, the connection type must be AMQPSSLConnection::class');
             }
-            if (!empty($connection['ssl_context']) && $connection['type'] !== AMQPSSLConnection::class) {
+            // 也接受 AMQPSSLConnection 的子类（如 NamedSSLConnection）
+            if (!empty($connection['ssl_context']) && $connection['type'] !== AMQPSSLConnection::class
+                && !is_subclass_of($connection['type'], AMQPSSLConnection::class)) {
                 throw new InvalidConfigException('If you are using a ssl connection, the connection type must be AMQPSSLConnection::class');
             }
         }

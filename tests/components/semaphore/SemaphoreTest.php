@@ -13,7 +13,7 @@ class SemaphoreTest extends TestCase
     /**
      * 创建一个用于测试的 Semaphore 实现
      */
-    private function createTestSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 0, Logger $logger = null): Semaphore
+    private function createTestSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 0, ?Logger $logger = null): Semaphore
     {
         // 如果没有提供 Logger，使用静默 Logger
         if ($logger === null) {
@@ -217,10 +217,56 @@ class SemaphoreTest extends TestCase
 
         // 由于 acquireSleep > 0，会循环重试，但为了避免测试时间过长，
         // 我们使用 mock，实际不会 sleep
-        // 注意：由于 sleep() 是 PHP 内置函数，无法直接 mock，所以这个测试
-        // 实际上会 sleep(1)，但为了测试逻辑正确性，我们接受这个代价
+        // 注意：等待用的是 PHP 内置函数，无法直接 mock，所以这个测试
+        // 实际上会等待 1 秒，但为了测试逻辑正确性，我们接受这个代价
         $result = $semaphore->acquire_wait();
         $this->assertTrue($result);
+    }
+
+    /**
+     * 等待期间收到信号，acquire_wait() 必须返回 false 让上层处理。
+     *
+     * 回归点：以前靠 sleep() 的返回值判断是否被打断，该返回值是剩余的整秒数，向下取整时
+     * 信号落在最后一秒内返回 0，会被当成没被打断，之后继续循环抢名额，信号一直挂起。
+     * PHP 8 和 Alpine（musl）上的 PHP 7 都是向下取整，旧代码在这两种环境下本用例都会失败。
+     */
+    public function testAcquireWaitReturnsFalseWhenInterruptedInLastSecond()
+    {
+        if (!extension_loaded('pcntl')) {
+            $this->markTestSkipped('The pcntl extension is required.');
+        }
+
+        $redis = $this->createMock(Connection::class);
+        $semaphore = $this->getMockForAbstractClass(
+            Semaphore::class,
+            [$redis, 'test:key', 10, $this->createSilentLogger(), 600, 1] // acquireSleep = 1
+        );
+        // 第一次失败进入等待；如果等待没有因为信号而结束，就会发起第二次获取。
+        // acquire() 故意耗掉 0.5 秒：定时器 1 秒后触发，这样信号落在 1 秒等待的正中间，
+        // 既在最后一秒内，又离两端各留 0.5 秒余量，不会因为定时器抖动而变得不稳定
+        $semaphore->expects($this->once())
+            ->method('acquire')
+            ->willReturnCallback(function () {
+                usleep(500000);
+                return false;
+            });
+        $semaphore->expects($this->any())
+            ->method('release');
+        $semaphore->expects($this->any())
+            ->method('heartbeat');
+
+        pcntl_signal(SIGALRM, function () {
+        });
+        pcntl_alarm(1);
+
+        try {
+            $result = $semaphore->acquire_wait();
+        } finally {
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, SIG_DFL);
+        }
+
+        $this->assertFalse($result, '等待被信号打断时应返回 false');
     }
 
     public function testExecuteWithRetryNonSocketException()
@@ -245,6 +291,40 @@ class SemaphoreTest extends TestCase
                 return $redis->eval('return "success"', 0, [], []);
             }
         ]);
+    }
+
+    /**
+     * Redis 返回错误回复（WRONGTYPE、READONLY 等）时，yii2-redis 抛出的 yii\db\Exception 的 code 是字符串。
+     * 应当包装成 RuntimeException 交给上层处理，而不是因为参数类型不对抛出 \Error：
+     * Consumer 的心跳和释放只捕获 \Exception，\Error 会让进程直接崩溃，真实的 Redis 错误也被掩盖。
+     */
+    public function testExecuteWithRetryWrapsExceptionWithStringCode()
+    {
+        $redis = $this->getMockBuilder(Connection::class)
+            ->setMethods(['getIsActive', '__call'])
+            ->getMock();
+        $redis->expects($this->once())
+            ->method('getIsActive')
+            ->willReturn(true);
+        $redis->expects($this->once())
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willThrowException(new \yii\db\Exception('Redis error: WRONGTYPE Operation against a key holding the wrong kind of value'));
+
+        $semaphore = $this->createTestSemaphore($redis, 'test:key', 10);
+
+        try {
+            $this->invokeMethod($semaphore, 'executeWithRetry', [
+                function () use ($redis) {
+                    return $redis->eval('return "success"', 0, [], []);
+                }
+            ]);
+            $this->fail('应当抛出 RuntimeException');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('WRONGTYPE', $e->getMessage(), '应保留 Redis 的原始错误信息');
+            $this->assertSame(0, $e->getCode(), '字符串 code 应转换为 0');
+            $this->assertInstanceOf(\yii\db\Exception::class, $e->getPrevious());
+        }
     }
 
     public function testEnsureConnectionOpenThrowsException()

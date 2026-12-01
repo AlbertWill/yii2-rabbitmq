@@ -2,8 +2,8 @@
 
 namespace mikemadisonweb\rabbitmq\tests\components\semaphore;
 
-use mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore;
 use mikemadisonweb\rabbitmq\components\semaphore\IncrSemaphore;
+use mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore;
 use mikemadisonweb\rabbitmq\tests\TestCase;
 use yii\redis\Connection;
 
@@ -110,9 +110,21 @@ class IntegrationSemaphoreTest extends TestCase
         return new IncrSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
     }
 
-    private function createHashSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 60): HashSemaphore
+    private function createZsetSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 60): ZsetSemaphore
     {
-        return new HashSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
+        return new ZsetSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
+    }
+
+    /**
+     * 读取 key 的类型（兼容 RESP2 字符串 / RESP3 table 返回形态）
+     */
+    private function getKeyType(string $key): string
+    {
+        $type = self::$redis->__call('type', [$key]);
+        if (is_array($type)) {
+            $type = $type['ok'] ?? 'none';
+        }
+        return (string)$type;
     }
 
     /**
@@ -221,47 +233,6 @@ class IntegrationSemaphoreTest extends TestCase
     }
 
     /**
-     * 测试 HashSemaphore 的真实并发获取
-     */
-    public function testHashSemaphoreRealConcurrentAcquire()
-    {
-        $limit = 5;
-        $concurrentCount = 10;
-        $key = $this->generateTestKey('test:hash:concurrent');
-        
-        $semaphores = [];
-        $results = [];
-        
-        // 创建多个 semaphore 实例（每个实例有唯一的 token）
-        for ($i = 0; $i < $concurrentCount; $i++) {
-            $semaphores[] = $this->createHashSemaphore(self::$redis, $key, $limit, 600);
-        }
-        
-        // 顺序执行 acquire
-        for ($i = 0; $i < $concurrentCount; $i++) {
-            $results[] = $semaphores[$i]->acquire();
-        }
-        
-        // 验证成功数量不超过 limit
-        $successCount = 0;
-        foreach ($results as $result) {
-            if ($result) {
-                $successCount++;
-            }
-        }
-        
-        $this->assertEquals($limit, $successCount, "应该有 {$limit} 个成功获取");
-        $this->assertLessThanOrEqual($limit, $successCount, "成功数量不应超过 limit");
-        
-        // 清理：释放所有已获取的 semaphore
-        foreach ($semaphores as $index => $semaphore) {
-            if ($results[$index]) {
-                $semaphore->release();
-            }
-        }
-    }
-
-    /**
      * 测试获取-释放-再获取的完整流程（真实 Redis）
      */
     public function testRealAcquireReleaseAcquireFlow()
@@ -299,7 +270,7 @@ class IntegrationSemaphoreTest extends TestCase
         
         // 创建多个实例
         for ($i = 0; $i < $limit + 2; $i++) {
-            $semaphores[] = $this->createHashSemaphore(self::$redis, $key, $limit, 600);
+            $semaphores[] = $this->createZsetSemaphore(self::$redis, $key, $limit, 600);
         }
         
         // 连续获取直到达到 limit
@@ -423,9 +394,9 @@ class IntegrationSemaphoreTest extends TestCase
     {
         $key = $this->generateTestKey('test:limit:one');
         
-        $semaphore1 = $this->createHashSemaphore(self::$redis, $key, 1, 600);
-        $semaphore2 = $this->createHashSemaphore(self::$redis, $key, 1, 600);
-        $semaphore3 = $this->createHashSemaphore(self::$redis, $key, 1, 600);
+        $semaphore1 = $this->createZsetSemaphore(self::$redis, $key, 1, 600);
+        $semaphore2 = $this->createZsetSemaphore(self::$redis, $key, 1, 600);
+        $semaphore3 = $this->createZsetSemaphore(self::$redis, $key, 1, 600);
         
         // 第一次获取应该成功
         $result1 = $semaphore1->acquire();
@@ -463,7 +434,7 @@ class IntegrationSemaphoreTest extends TestCase
         
         // 创建多个 semaphore 实例
         for ($i = 0; $i < $concurrentCount; $i++) {
-            $semaphores[] = $this->createHashSemaphore(self::$redis, $key, $limit, 600);
+            $semaphores[] = $this->createZsetSemaphore(self::$redis, $key, $limit, 600);
         }
         
         // 快速顺序执行 acquire（模拟并发）
@@ -512,6 +483,143 @@ class IntegrationSemaphoreTest extends TestCase
                 $semaphore->release();
             }
         }
+    }
+
+    /**
+     * 测试 ZsetSemaphore 基础流转：acquire → heartbeat 续期 → release 清空（真实 Redis）
+     */
+    public function testZsetSemaphoreRealAcquireReleaseHeartbeat()
+    {
+        $key = $this->generateTestKey('test:semaphore:zset:basic');
+        $limit = 3;
+        $ttl = 3; // interval = 1 秒，便于快速触发心跳窗口
+
+        $semaphore = $this->createZsetSemaphore(self::$redis, $key, $limit, $ttl);
+        $token = $this->getInaccessibleProperty($semaphore, 'token');
+
+        // 获取成功：zset 有一个成员（本进程 token），key 类型为 zset
+        $this->assertTrue($semaphore->acquire(), '获取应该成功');
+        $this->assertEquals('zset', $this->getKeyType($key), 'key 类型应该是 zset');
+        $this->assertEquals(1, self::$redis->__call('zcard', [$key]));
+
+        // 记录初始 score（= now + ttl）
+        $scoreBefore = (float)self::$redis->__call('zscore', [$key, $token]);
+        $this->assertGreaterThan(time(), $scoreBefore, 'score 应该是未来的过期时间戳');
+
+        // 等待超过心跳节流窗口（1 秒）后心跳，score 应被刷新得更大
+        sleep(2);
+        $semaphore->heartbeat();
+        $scoreAfter = (float)self::$redis->__call('zscore', [$key, $token]);
+        $this->assertGreaterThan($scoreBefore + 1, $scoreAfter, 'heartbeat 后 score（过期时间戳）应该被刷新');
+
+        // 释放后 zset 清空并立即删除 key
+        $semaphore->release();
+        $this->assertEquals(0, self::$redis->__call('zcard', [$key]));
+        $this->assertEquals(0, self::$redis->__call('exists', [$key]), '释放后空集合应立即删除 key');
+    }
+
+    /**
+     * 测试 ZsetSemaphore 核心特性：崩溃（未 release）的 token 过期后自动回收（真实 Redis）
+     *
+     * 这是 ZsetSemaphore 的核心优势（旧版整 key TTL 实现已删除）：
+     * 崩溃进程的名额在 ttl 秒后被 acquire 自动回收，无需人工干预
+     */
+    public function testZsetSemaphoreCrashedTokenAutoRecycled()
+    {
+        $key = $this->generateTestKey('test:semaphore:zset:crash');
+        $limit = 1;
+        $ttl = 2;
+
+        // 实例 A 获取后不释放（模拟进程崩溃）
+        $semaphoreA = $this->createZsetSemaphore(self::$redis, $key, $limit, $ttl);
+        $tokenA = $this->getInaccessibleProperty($semaphoreA, 'token');
+        $this->assertTrue($semaphoreA->acquire(), 'A 获取应该成功');
+
+        // 等待 token 过期（score = acquire+2，3 秒后必然过期）；key 兜底 EXPIRE = ttl*2 = 4 秒
+        sleep(3);
+
+        // 实例 B 应能获取：acquire 先清理过期成员再判 limit，A 的名额被自动回收
+        $semaphoreB = $this->createZsetSemaphore(self::$redis, $key, $limit, $ttl);
+        $tokenB = $this->getInaccessibleProperty($semaphoreB, 'token');
+        $this->assertTrue($semaphoreB->acquire(), '崩溃 token 过期后，B 应能获取名额');
+
+        // zset 只包含 B 的 token，A 的崩溃 token 已被清理
+        $this->assertEquals(1, self::$redis->__call('zcard', [$key]));
+        $this->assertNull(self::$redis->__call('zscore', [$key, $tokenA]), 'A 的崩溃 token 应已被回收');
+        $this->assertNotNull(self::$redis->__call('zscore', [$key, $tokenB]), 'B 的 token 应在集合中');
+
+        // 清理
+        $semaphoreB->release();
+    }
+
+    /**
+     * 测试 ZsetSemaphore 对旧版实现（已删除的 HashSemaphore）遗留 SET 类型 key 的自动迁移（真实 Redis）
+     */
+    public function testZsetSemaphoreMigratesLegacySetKey()
+    {
+        $key = $this->generateTestKey('test:semaphore:zset:migrate');
+
+        // 先用 SADD 造一个旧版实现留下的 SET 类型 key
+        self::$redis->__call('sadd', [$key, 'legacy-token-1', 'legacy-token-2']);
+        self::$redis->__call('expire', [$key, 300]);
+        $this->assertEquals('set', $this->getKeyType($key), '前置条件：key 应为旧版 SET 类型');
+
+        // ZsetSemaphore acquire 时检测类型不兼容，DEL 旧 key 并重建为 zset（避免 WRONGTYPE）
+        $semaphore = $this->createZsetSemaphore(self::$redis, $key, 5, 600);
+        $this->assertTrue($semaphore->acquire(), '迁移旧 SET key 后获取应该成功');
+        $this->assertEquals('zset', $this->getKeyType($key), 'key 应已迁移为 zset 类型');
+        $this->assertEquals(1, self::$redis->__call('zcard', [$key]), '旧 token 不应残留');
+
+        // 清理
+        $semaphore->release();
+    }
+
+    /**
+     * 测试 ZsetSemaphore 全挂死兜底：所有进程崩溃后 key 经 EXPIRE ttl*2 自动删除（真实 Redis）
+     */
+    public function testZsetSemaphoreKeyExpirySafetyNet()
+    {
+        $key = $this->generateTestKey('test:semaphore:zset:safety');
+        $limit = 1;
+        $ttl = 1; // 兜底 EXPIRE = ttl*2 = 2 秒
+
+        $semaphore = $this->createZsetSemaphore(self::$redis, $key, $limit, $ttl);
+        $this->assertTrue($semaphore->acquire(), '获取应该成功');
+
+        // 模拟全部进程崩溃：不 release 也不 heartbeat，等待超过 ttl*2
+        sleep(3);
+
+        // key 已被兜底 EXPIRE 删除，不残留垃圾 key
+        $this->assertEquals(0, self::$redis->__call('exists', [$key]), '全挂死后 key 应被兜底过期删除');
+    }
+
+    /**
+     * 测试 ZsetSemaphore 的 limit 强制，以及持有者重复 acquire 的幂等性（真实 Redis）
+     */
+    public function testZsetSemaphoreLimitEnforcementReal()
+    {
+        $key = $this->generateTestKey('test:semaphore:zset:limit');
+        $limit = 2;
+
+        $semaphoreA = $this->createZsetSemaphore(self::$redis, $key, $limit, 600);
+        $semaphoreB = $this->createZsetSemaphore(self::$redis, $key, $limit, 600);
+        $semaphoreC = $this->createZsetSemaphore(self::$redis, $key, $limit, 600);
+
+        $this->assertTrue($semaphoreA->acquire(), '第一个应该成功');
+        $this->assertTrue($semaphoreB->acquire(), '第二个应该成功');
+        $this->assertFalse($semaphoreC->acquire(), '达到 limit 后应该失败');
+
+        // 释放一个名额后可以再次获取
+        $semaphoreA->release();
+        $this->assertTrue($semaphoreC->acquire(), '释放后应该可以再次获取');
+
+        // 集合已满（B、C），持有者重复 acquire 应幂等成功，且不突破 limit
+        $this->assertTrue($semaphoreC->acquire(), '集合满时持有者重复 acquire 应幂等成功');
+        $this->assertEquals($limit, self::$redis->__call('zcard', [$key]));
+
+        // 清理
+        $semaphoreB->release();
+        $semaphoreC->release();
     }
 }
 

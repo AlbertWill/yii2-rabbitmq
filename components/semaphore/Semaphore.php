@@ -72,9 +72,10 @@ abstract class Semaphore
 
     /**
      * 尝试获取信号量，如果获取不到则等待指定时间后重试
-     * 每次获取失败后会等待 acquireSleep 秒后再次尝试，直到成功获取到信号量
+     * 每次获取失败后会等待 acquireSleep 秒后再次尝试，直到成功获取到信号量；
+     * 等待期间收到信号则返回 false，由上层处理挂起的信号
      *
-     * @return bool 成功获取到信号量返回 true
+     * @return bool 成功获取到信号量返回 true，等待被信号打断返回 false
      */
     public function acquire_wait(): bool
     {
@@ -110,17 +111,18 @@ abstract class Semaphore
 
             $this->logger->logDebug("[Semaphore] 第 {$attemptCount} 次获取信号量失败, 等待{$sleepTimeWithJitter}秒（基础: {$this->acquireSleep}秒, 浮动范围: ±{$jitterRange}秒）, key: {$this->key}");
 
-            // 如果返回值 > 0，说明被信号中断，应该处理信号并返回 false 让上层判断
+            // 等待，并判断是否被信号打断。
+            // 不能用 sleep()：它的返回值是剩余的整秒数，向下取整时信号落在最后一秒内就返回 0，
+            // 会被当成没被打断，信号一直挂起到别处才被执行。
+            // 是否向下取整取决于 PHP 版本和 libc：PHP 8 和 Alpine（musl）上的 PHP 7 是，macOS 上的 PHP 7 不是，
+            // 所以 PHP 7 并不安全。time_nanosleep() 被信号打断时返回带剩余时间的数组，不受取整影响
             $sleepStart = microtime(true);
-            $remainingSeconds = sleep($sleepTimeWithJitter);
-            $sleepEnd = microtime(true);
-            $actualSleepTimeElapsed = round($sleepEnd - $sleepStart, 2);
+            $interrupted = is_array(time_nanosleep($sleepTimeWithJitter, 0));
+            $actualSleepTimeElapsed = round(microtime(true) - $sleepStart, 2);
 
-            // 如果 sleep() 被信号中断（返回值 > 0），返回 false 让上层处理信号
-            if ($remainingSeconds > 0) {
-                $this->logger->logDebug("[Semaphore] sleep 被信号中断, 剩余时间: {$remainingSeconds}秒, 实际等待: {$actualSleepTimeElapsed}秒, key: {$this->key}");
-
-                // 返回 false，让上层（Consumer）处理挂起的信号并根据 forceStop 标志判断是否退出
+            // 被信号中断则返回 false，让上层（Consumer）处理挂起的信号并根据 forceStop 标志判断是否退出
+            if ($interrupted) {
+                $this->logger->logDebug("[Semaphore] sleep 被信号中断, 实际等待: {$actualSleepTimeElapsed}秒, key: {$this->key}");
                 return false;
             }
         }
@@ -226,10 +228,12 @@ abstract class Semaphore
                 // 最后一次重试失败，抛出异常
                 break;
             } catch (\Exception $e) {
-                // 其他异常（如 Lua 脚本错误、Redis 命令错误等）直接抛出，不重试
+                // 其他异常（如 Lua 脚本错误、Redis 命令错误等）直接抛出，不重试。
+                // yii\db\Exception 的 code 是字符串，而 RuntimeException 的 code 必须是 int，
+                // 不转换的话这里会抛出 \Error，穿透上层只捕获 \Exception 的兜底逻辑
                 throw new \RuntimeException(
                     "Redis semaphore operation failed: " . $e->getMessage(),
-                    $e->getCode(),
+                    (int) $e->getCode(),
                     $e
                 );
             }

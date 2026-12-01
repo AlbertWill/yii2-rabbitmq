@@ -2,7 +2,7 @@
 
 namespace mikemadisonweb\rabbitmq\events;
 
-use mikemadisonweb\rabbitmq\components\Consumer;
+use mikemadisonweb\rabbitmq\components\Producer;
 use PhpAmqpLib\Message\AMQPMessage;
 use yii\base\Event;
 
@@ -17,7 +17,7 @@ class RabbitMQPublisherEvent extends Event
     public $message;
 
     /**
-     * @var Consumer
+     * @var Producer
      */
     public $producer;
 }

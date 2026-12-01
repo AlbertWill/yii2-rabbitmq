@@ -3,7 +3,7 @@ RabbitMQ Extension for Yii2
 Wrapper based on php-amqplib library to incorporate messaging in your Yii2 application via RabbitMQ. Inspired by RabbitMqBundle for Symfony framework.
 
 **Note**: This is a fork of [mikemadisonweb/yii2-rabbitmq](https://github.com/mikemadisonweb/yii2-rabbitmq) with the following enhancements:
-- **Multi-connection isolation**: Each connection independently manages its queues, exchanges, and bindings
+- **Multi-connection isolation**: Each connection only declares the routing entries of its own producers and consumers — a queue belongs to a connection when a producer or consumer on it has the same `name`
 - **Automatic reconnection**: Consumer and Producer automatically handle connection failures and reconnect
 - **Semaphore support**: Control concurrent consumer instances in Kubernetes auto-scaling scenarios
 
@@ -81,6 +81,7 @@ return [
                 ]
                 // When multiple connections is used you need to specify a `name` option for each one and define them in producer and consumer configuration blocks.
                 // Each connection will independently manage its queues, exchanges, and bindings.
+                // A queue belongs to a connection only when a producer or consumer on that connection has the same `name`; other queues are not declared anywhere.
             ],
             'exchanges' => [
                 [
@@ -126,6 +127,10 @@ return [
     ],
 ];
 ```
+**Connection class:** leave `type` unset to get the default `mikemadisonweb\rabbitmq\components\NamedConnection`, an `AMQPLazyConnection` subclass that declares the `name` property the extension uses to identify a connection (reconnection and per-connection routing depend on it). For SSL, set `type` to `NamedSSLConnection` together with `ssl_context` (the type has to be `AMQPSSLConnection` or a subclass of it). If you configure your own connection class, it has to declare `public $name` as well: creating the property dynamically is deprecated since PHP 8.2 and fails in PHP 9.
+
+**Multi-connection routing:** `declare-all`, producers and consumers only declare the routing entries that belong to the connection they use. A queue is attached to a connection when a producer or consumer on that connection has the same `name` as the queue; its bindings and the exchanges they reference follow it. A queue whose name matches no producer or consumer is not declared on any connection — `rabbitmq/declare-all` still reports success — so keep the producer and consumer names equal to the queue names (one producer and/or one consumer per queue, all named after the queue).
+
 To use this extension you should be familiar with the basic concepts of RabbitMQ. If you are not confident in your knowledge I suggest reading [this article](https://mikemadisonweb.github.io/2017/05/04/tldr-series-rabbitmq/).
 
 The 'callback' parameter can be a class name or a service name from [dependency injection container](http://www.yiiframework.com/doc-2.0/yii-di-container.html). Starting from Yii version 2.0.11 you can configure your container like this:
@@ -210,7 +215,7 @@ Console commands
 -------------
 Extension provides several console commands:
 - **rabbitmq/consume** - Run a consumer
-- **rabbitmq/declare-all** - Create RabbitMQ exchanges, queues and bindings based on configuration
+- **rabbitmq/declare-all** - Create RabbitMQ exchanges, queues and bindings based on configuration (only the entries that belong to the given connection, see "Multi-connection routing" above)
 - **rabbitmq/declare-exchange** - Create the exchange listed in configuration
 - **rabbitmq/declare-queue** - Create the queue listed in configuration
 - **rabbitmq/delete-all** - Delete all RabbitMQ exchanges and queues that is defined in configuration
@@ -312,6 +317,8 @@ For Consumers, the reconnection process preserves the semaphore (if configured) 
 #### Semaphore Support (Kubernetes Auto-scaling)
 This extension supports semaphore-based concurrency control, which is useful in Kubernetes auto-scaling scenarios to limit the number of concurrent consumer instances.
 
+> **⚠️ BREAKING CHANGE**: The default semaphore implementation has been changed from `HashSemaphore` to `ZsetSemaphore`, and **`HashSemaphore` has been removed**. If you explicitly configured `'type' => HashSemaphore::class`, you must remove that line (fall back to the default) or switch to `ZsetSemaphore`/`IncrSemaphore` — configuring the removed class now fails validation with an `InvalidConfigException`. Read the migration guide below before upgrading.
+
 **What is Semaphore?**
 Semaphore is a distributed concurrency control mechanism that uses Redis to coordinate multiple consumer processes. It ensures that no more than a specified number of consumer instances are running simultaneously, which is crucial in containerized environments like Kubernetes where auto-scaling can create multiple pod instances.
 
@@ -327,11 +334,11 @@ Semaphore is a distributed concurrency control mechanism that uses Redis to coor
 'rabbitmq' => [
     // ... other config ...
     'semaphore' => [
-        'type' => \mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore::class,  // or IncrSemaphore::class
+        'type' => \mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore::class,  // Default; IncrSemaphore::class optional
         'redis_component_name' => 'redis',  // Redis component name in Yii2
         'limit' => 10,                      // Maximum concurrent consumers (default: -1, disabled)
         'ttl' => 300,                       // Semaphore TTL in seconds (default: 300)
-        'acquire_sleep' => 60,              // Sleep interval when acquisition fails in seconds (default: 60)
+        'acquire_sleep' => 30,              // Sleep interval when acquisition fails in seconds (default: 30)
     ],
     'consumers' => [
         [
@@ -350,27 +357,45 @@ Semaphore is a distributed concurrency control mechanism that uses Redis to coor
 
 **Semaphore Types:**
 
-1. **HashSemaphore** (Recommended for most cases)
-   - Uses Redis Set to track unique tokens for each consumer instance
-   - Each consumer gets a unique token, allowing better tracking and debugging
-   - Better for scenarios where you need to identify which specific instances are running
-   - Slightly more Redis memory usage but provides better observability
+1. **ZsetSemaphore** (Default, recommended)
+   - Uses a Redis Sorted Set (ZSET) where each member is a consumer token and the score is its expiry timestamp
+   - **Crash-safe**: slots held by crashed processes are automatically recycled `ttl` seconds later — `acquire` cleans expired members before checking the limit
+   - Heartbeat only refreshes its own token and is throttled to once per `ttl/3`, keeping Redis QPS low even at high message throughput
+   - The whole key carries a fallback `EXPIRE ttl*2` so nothing leaks even if every process dies
+   - Uses Redis server time (`TIME`) inside Lua as a unified clock — immune to clock drift across app servers
+   - **Requires Redis Server 5.0 or newer**: its Lua scripts call `TIME` before writing. Older servers replicate scripts verbatim by default and reject that with `Write commands not allowed after non deterministic commands`, so both `acquire` and `heartbeat` fail. `IncrSemaphore` has no such requirement
+   - Observability: `ZRANGE rabbitmq:semaphore:{app_id}:{consumer} 0 -1 WITHSCORES` shows each holder and its expiry timestamp
+   - When a slot is lost (token expired), a red warning is printed and the process keeps consuming unprotected — restart the consumer when you see it
+   - **Constraint**: `ttl` must be greater than the maximum processing time of a single message (no heartbeat is sent while a message callback runs), otherwise the slot may expire mid-task and briefly exceed the limit
+   - **Constraint**: heartbeats are only sent when `wait()` returns, so `idle_timeout` must stay well below `ttl` (the defaults, 60s and 300s, are fine). A consumer that blocks indefinitely (`idle_timeout = 0`) never heartbeats while idle and will lose its slot
 
 2. **IncrSemaphore** (Better performance)
    - Uses Redis INCR/DECR to maintain a simple counter
    - Lower memory footprint and slightly better performance
    - Suitable for high-throughput scenarios where instance tracking is not needed
    - Simpler implementation, less Redis operations
+   - **Not crash-safe**: there are no per-process tokens, so a slot taken by a crashed process is only returned when the whole key expires, i.e. once no holder has touched it for `ttl` seconds. While other holders keep acquiring or heartbeating, every crash permanently reduces the available capacity — use `ZsetSemaphore` if consumers may crash
+
+The former `HashSemaphore` (Redis Set of tokens with a whole-key TTL) has been **removed**: its design let any live process's heartbeat renew the entire key — including tokens of crashed processes — so crashed tokens were never recycled and gradually ate the available concurrency. `ZsetSemaphore` replaces it as the default.
+
+**Semaphore Migration Guide:**
+
+Read this before upgrading a deployment that ran the old (`HashSemaphore`, Redis SET key) version:
+
+- **Stop all processes of that consumer before switching versions.** The old and new implementations use incompatible Redis key types (SET vs ZSET) on the same key. Mixing old and new processes on one key is unsupported.
+- **Upgrading to `ZsetSemaphore`**: the first new process's `acquire` detects the legacy SET key, deletes it and rebuilds a ZSET. Any still-running old processes lose their slots at that moment (brief over-limit possible), and they do not survive it either: their next heartbeat (or `acquire` after a restart) runs a SET command against the ZSET, and the old code turns Redis's `WRONGTYPE` error reply into an uncaught `\Error`, so the process crashes.
+- **`HashSemaphore` has been removed** — it cannot be selected via `type` anymore. Rolling back means reverting the package version entirely; the old code will `SADD` against the ZSET key left behind and **fail to start**. If you must roll back, `DEL rabbitmq:semaphore:{app_id}:{consumer_name}` first.
+- **Safe procedure**: stop all consumers of that name, optionally `DEL rabbitmq:semaphore:{app_id}:{consumer_name}`, then start the new version. Standard systemd/supervisor restart flows (stop old, then start new) are naturally safe.
 
 **Configuration Parameters:**
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `type` | string | `HashSemaphore::class` | Semaphore implementation class (`HashSemaphore::class` or `IncrSemaphore::class`) |
+| `type` | string | `ZsetSemaphore::class` | Semaphore implementation class (`ZsetSemaphore::class` or `IncrSemaphore::class`; `HashSemaphore` was removed) |
 | `redis_component_name` | string | `'redis'` | Name of the Redis component in Yii2 application |
 | `limit` | int | `-1` | Maximum concurrent consumer instances. When `<= 0`, semaphore is disabled |
-| `ttl` | int | `300` | Time-to-live in seconds. Semaphore key expires after this time if no heartbeat |
-| `acquire_sleep` | int | `60` | Sleep interval (seconds) when semaphore acquisition fails. Minimum value is 1 |
+| `ttl` | int | `300` | Time-to-live in seconds. For `ZsetSemaphore` it must exceed the maximum processing time of a single message (no heartbeat while a callback runs) |
+| `acquire_sleep` | int | `30` | Sleep interval (seconds) when semaphore acquisition fails. Minimum value is 1 |
 
 **Semaphore Key Format:**
 The semaphore key is automatically generated as: `rabbitmq:semaphore:{app_id}:{consumer_name}` to avoid conflicts between different projects and consumers.
@@ -390,7 +415,7 @@ Example:
 - When `limit <= 0`, semaphore control is disabled
 - The semaphore is automatically acquired when the consumer starts and released when it stops
 - During reconnection, the semaphore state is preserved to maintain proper concurrency control
-- If a consumer crashes without releasing the semaphore, it will expire after `ttl` seconds
+- If a consumer crashes without releasing the semaphore, its slot is reclaimed after `ttl` seconds under the default `ZsetSemaphore` (expired tokens are recycled on the next `acquire`)
 - `acquire_sleep` must be at least 1 second. The system will continuously retry acquiring the semaphore until successful or interrupted by a signal
 
 **Recommended Configuration Strategy for `acquire_sleep`:**
@@ -466,7 +491,8 @@ $rabbitmq_defaults = [
         'connections' => [
             [
                 'name' => self::DEFAULT_CONNECTION_NAME,
-                'type' => AMQPLazyConnection::class,
+                // AMQPLazyConnection 子类，声明了扩展用来标识连接的 $name 属性
+                'type' => \mikemadisonweb\rabbitmq\components\NamedConnection::class,
                 'url' => null,
                 'host' => null,
                 'port' => 5672,
@@ -557,11 +583,11 @@ $rabbitmq_defaults = [
             'system_memory' => false,
         ],
         'semaphore' => [
-            'type' => HashSemaphore::class,      // Default semaphore type
+            'type' => ZsetSemaphore::class,      // Default semaphore type
             'redis_component_name' => 'redis',   // Redis component name
             'limit' => -1,                       // Default limit (-1 means disabled)
             'ttl' => 300,                        // Default TTL in seconds
-            'acquire_sleep' => 60,               // Default sleep interval in seconds
+            'acquire_sleep' => 30,               // Default sleep interval in seconds
         ],
     ];
 ```

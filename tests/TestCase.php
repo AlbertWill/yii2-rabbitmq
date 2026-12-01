@@ -11,6 +11,12 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
     public static $params;
 
     /**
+     * 是否需要调用 Reflection*::setAccessible()。
+     * PHP 8.1 起私有成员默认可以通过反射访问，该方法不再起作用，PHP 8.5 起调用还会产生弃用提示
+     */
+    const NEEDS_SET_ACCESSIBLE = PHP_VERSION_ID < 80100;
+
+    /**
      * Clean up after test.
      * By default the application created with [[mockApplication]] will be destroyed.
      */
@@ -75,9 +81,11 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
     {
         $reflection = new \ReflectionObject($object);
         $method = $reflection->getMethod($method);
-        $method->setAccessible(true);
+        if (self::NEEDS_SET_ACCESSIBLE) {
+            $method->setAccessible(true);
+        }
         $result = $method->invokeArgs($object, $args);
-        if ($revoke) {
+        if ($revoke && self::NEEDS_SET_ACCESSIBLE) {
             $method->setAccessible(false);
         }
         return $result;
@@ -98,9 +106,11 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
             $class = $class->getParentClass();
         }
         $property = $class->getProperty($propertyName);
-        $property->setAccessible(true);
+        if (self::NEEDS_SET_ACCESSIBLE) {
+            $property->setAccessible(true);
+        }
         $property->setValue($object, $value);
-        if ($revoke) {
+        if ($revoke && self::NEEDS_SET_ACCESSIBLE) {
             $property->setAccessible(false);
         }
     }
@@ -119,9 +129,11 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
             $class = $class->getParentClass();
         }
         $property = $class->getProperty($propertyName);
-        $property->setAccessible(true);
+        if (self::NEEDS_SET_ACCESSIBLE) {
+            $property->setAccessible(true);
+        }
         $result = $property->getValue($object);
-        if ($revoke) {
+        if ($revoke && self::NEEDS_SET_ACCESSIBLE) {
             $property->setAccessible(false);
         }
         return $result;

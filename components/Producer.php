@@ -148,7 +148,7 @@ class Producer extends BaseRabbitMQ
      * @param array|null $headers
      * @throws \Throwable
      */
-    public function publish($msgBody, string $exchangeName, string $routingKey = '', array $additionalProperties = [], array $headers = null)
+    public function publish($msgBody, string $exchangeName, string $routingKey = '', array $additionalProperties = [], ?array $headers = null)
     {
         try {
             $this->execPublish($msgBody, $exchangeName, $routingKey, $additionalProperties, $headers);
@@ -183,7 +183,7 @@ class Producer extends BaseRabbitMQ
      * @param string $exchangeName
      * @param string $routingKey
      * @param array  $additionalProperties
-     * @param array  $headers
+     * @param array|null $headers
      *
      * @throws RuntimeException
      */
@@ -192,7 +192,7 @@ class Producer extends BaseRabbitMQ
         string $exchangeName,
         string $routingKey = '',
         array $additionalProperties = [],
-        array $headers = null
+        ?array $headers = null
     ) {
         if ($this->autoDeclare)
         {

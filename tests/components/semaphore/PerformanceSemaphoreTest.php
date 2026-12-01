@@ -2,8 +2,8 @@
 
 namespace mikemadisonweb\rabbitmq\tests\components\semaphore;
 
-use mikemadisonweb\rabbitmq\components\semaphore\HashSemaphore;
 use mikemadisonweb\rabbitmq\components\semaphore\IncrSemaphore;
+use mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore;
 use mikemadisonweb\rabbitmq\tests\TestCase;
 use yii\redis\Connection;
 
@@ -95,9 +95,9 @@ class PerformanceSemaphoreTest extends TestCase
         return new IncrSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
     }
 
-    private function createHashSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 60): HashSemaphore
+    private function createZsetSemaphore(Connection $redis, string $key, int $limit, int $ttl = 600, int $acquireSleep = 60): ZsetSemaphore
     {
-        return new HashSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
+        return new ZsetSemaphore($redis, $key, $limit, $this->createSilentLogger(), $ttl, $acquireSleep);
     }
 
     /**
@@ -199,48 +199,6 @@ class PerformanceSemaphoreTest extends TestCase
     }
 
     /**
-     * 基准测试：HashSemaphore acquire 性能
-     */
-    public function testHashSemaphoreAcquirePerformance()
-    {
-        $key = $this->generateTestKey('test:semaphore:perf:hash:acquire');
-        $limit = 100;
-        $iterations = 1000;
-        
-        $semaphores = [];
-        $startTime = microtime(true);
-        $successCount = 0;
-        
-        for ($i = 0; $i < $iterations; $i++) {
-            $semaphore = $this->createHashSemaphore(self::$redis, $key, $limit, 600);
-            if ($semaphore->acquire()) {
-                $successCount++;
-                $semaphores[] = $semaphore;
-            }
-        }
-        
-        $endTime = microtime(true);
-        $totalTime = $endTime - $startTime;
-        $avgTime = ($totalTime / $iterations) * 1000; // 转换为毫秒
-        
-        // 清理
-        foreach ($semaphores as $semaphore) {
-            $semaphore->release();
-        }
-        
-        echo "\n=== HashSemaphore Acquire 性能测试 ===\n";
-        echo "总操作数: {$iterations}\n";
-        echo "成功数: {$successCount}\n";
-        echo "总耗时: " . number_format($totalTime, 4) . " 秒\n";
-        echo "平均耗时: " . number_format($avgTime, 2) . " 毫秒/次\n";
-        echo "吞吐量: " . number_format($iterations / $totalTime, 2) . " 操作/秒\n";
-        
-        // 性能断言：平均耗时应该小于 2 毫秒（HashSemaphore 需要生成 token，稍慢）
-        // 注意：实际性能取决于网络延迟和 Redis 服务器性能
-        $this->assertLessThan(2.0, $avgTime, '平均耗时应该小于 2 毫秒');
-    }
-
-    /**
      * 基准测试：acquire-release 循环性能
      */
     public function testAcquireReleaseCyclePerformance()
@@ -274,20 +232,20 @@ class PerformanceSemaphoreTest extends TestCase
     }
 
     /**
-     * 测试 HashSemaphore 和 IncrSemaphore 完整获取和释放操作的平均耗时对比
+     * 测试 ZsetSemaphore 和 IncrSemaphore 完整获取和释放操作的平均耗时对比
      */
     public function testAcquireReleaseAverageTimeComparison()
     {
         $incrKey = $this->generateTestKey('test:semaphore:perf:incr:acquire:release');
-        $hashKey = $this->generateTestKey('test:semaphore:perf:hash:acquire:release');
+        $zsetKey = $this->generateTestKey('test:semaphore:perf:zset:acquire:release');
         $limit = 10;
         $iterations = 1000;
-        
+
         // 测试 IncrSemaphore 完整获取和释放操作
         $incrSemaphore = $this->createIncrSemaphore(self::$redis, $incrKey, $limit, 600);
         $incrTimes = [];
         $incrStart = microtime(true);
-        
+
         for ($i = 0; $i < $iterations; $i++) {
             $opStart = microtime(true);
             if ($incrSemaphore->acquire()) {
@@ -296,37 +254,37 @@ class PerformanceSemaphoreTest extends TestCase
             $opEnd = microtime(true);
             $incrTimes[] = ($opEnd - $opStart) * 1000; // 转换为毫秒
         }
-        
+
         $incrEnd = microtime(true);
         $incrTotalTime = $incrEnd - $incrStart;
         $incrAvgTime = array_sum($incrTimes) / count($incrTimes);
         $incrMinTime = min($incrTimes);
         $incrMaxTime = max($incrTimes);
-        
-        // 测试 HashSemaphore 完整获取和释放操作
-        $hashTimes = [];
-        $hashStart = microtime(true);
-        
+
+        // 测试 ZsetSemaphore 完整获取和释放操作（每次新实例，与线上单进程生命周期形态一致）
+        $zsetTimes = [];
+        $zsetStart = microtime(true);
+
         for ($i = 0; $i < $iterations; $i++) {
             $opStart = microtime(true);
-            $hashSemaphore = $this->createHashSemaphore(self::$redis, $hashKey, $limit, 600);
-            if ($hashSemaphore->acquire()) {
-                $hashSemaphore->release();
+            $zsetSemaphore = $this->createZsetSemaphore(self::$redis, $zsetKey, $limit, 600);
+            if ($zsetSemaphore->acquire()) {
+                $zsetSemaphore->release();
             }
             $opEnd = microtime(true);
-            $hashTimes[] = ($opEnd - $opStart) * 1000; // 转换为毫秒
+            $zsetTimes[] = ($opEnd - $opStart) * 1000; // 转换为毫秒
         }
-        
-        $hashEnd = microtime(true);
-        $hashTotalTime = $hashEnd - $hashStart;
-        $hashAvgTime = array_sum($hashTimes) / count($hashTimes);
-        $hashMinTime = min($hashTimes);
-        $hashMaxTime = max($hashTimes);
-        
+
+        $zsetEnd = microtime(true);
+        $zsetTotalTime = $zsetEnd - $zsetStart;
+        $zsetAvgTime = array_sum($zsetTimes) / count($zsetTimes);
+        $zsetMinTime = min($zsetTimes);
+        $zsetMaxTime = max($zsetTimes);
+
         // 计算性能差异百分比
-        $performanceDiff = (($hashAvgTime - $incrAvgTime) / $incrAvgTime) * 100;
-        
-        echo "\n=== HashSemaphore vs IncrSemaphore 完整获取和释放操作平均耗时对比 ===\n";
+        $performanceDiff = (($zsetAvgTime - $incrAvgTime) / $incrAvgTime) * 100;
+
+        echo "\n=== ZsetSemaphore vs IncrSemaphore 完整获取和释放操作平均耗时对比 ===\n";
         echo "测试次数: {$iterations}\n";
         echo "Limit: {$limit}\n";
         echo "\nIncrSemaphore:\n";
@@ -335,22 +293,134 @@ class PerformanceSemaphoreTest extends TestCase
         echo "  - 最小耗时: " . number_format($incrMinTime, 4) . " 毫秒\n";
         echo "  - 最大耗时: " . number_format($incrMaxTime, 4) . " 毫秒\n";
         echo "  - 吞吐量: " . number_format($iterations / $incrTotalTime, 2) . " 操作/秒\n";
-        echo "\nHashSemaphore:\n";
-        echo "  - 总耗时: " . number_format($hashTotalTime, 4) . " 秒\n";
-        echo "  - 平均耗时: " . number_format($hashAvgTime, 4) . " 毫秒/次（完整获取+释放）\n";
-        echo "  - 最小耗时: " . number_format($hashMinTime, 4) . " 毫秒\n";
-        echo "  - 最大耗时: " . number_format($hashMaxTime, 4) . " 毫秒\n";
-        echo "  - 吞吐量: " . number_format($iterations / $hashTotalTime, 2) . " 操作/秒\n";
+        echo "\nZsetSemaphore:\n";
+        echo "  - 总耗时: " . number_format($zsetTotalTime, 4) . " 秒\n";
+        echo "  - 平均耗时: " . number_format($zsetAvgTime, 4) . " 毫秒/次（完整获取+释放）\n";
+        echo "  - 最小耗时: " . number_format($zsetMinTime, 4) . " 毫秒\n";
+        echo "  - 最大耗时: " . number_format($zsetMaxTime, 4) . " 毫秒\n";
+        echo "  - 吞吐量: " . number_format($iterations / $zsetTotalTime, 2) . " 操作/秒\n";
         echo "\n性能对比:\n";
         echo "  - 性能差异: " . number_format($performanceDiff, 2) . "%\n";
         if ($performanceDiff > 0) {
-            echo "  - IncrSemaphore 比 HashSemaphore 快 " . number_format($performanceDiff, 2) . "%\n";
+            echo "  - IncrSemaphore 比 ZsetSemaphore 快 " . number_format($performanceDiff, 2) . "%\n";
         } else {
-            echo "  - HashSemaphore 比 IncrSemaphore 快 " . number_format(abs($performanceDiff), 2) . "%\n";
+            echo "  - ZsetSemaphore 比 IncrSemaphore 快 " . number_format(abs($performanceDiff), 2) . "%\n";
         }
-        
+
         // 验证两种实现都能正常工作
         $this->assertGreaterThan(0, $incrAvgTime, 'IncrSemaphore 平均耗时应该大于 0');
-        $this->assertGreaterThan(0, $hashAvgTime, 'HashSemaphore 平均耗时应该大于 0');
+        $this->assertGreaterThan(0, $zsetAvgTime, 'ZsetSemaphore 平均耗时应该大于 0');
+    }
+
+    /**
+     * 基准测试：ZsetSemaphore acquire 性能（每次新实例，模拟独立消费者进程形态）
+     */
+    public function testZsetSemaphoreAcquirePerformance()
+    {
+        $key = $this->generateTestKey('test:semaphore:perf:zset:acquire');
+        $limit = 100;
+        $iterations = 1000;
+
+        $semaphores = [];
+        $startTime = microtime(true);
+        $successCount = 0;
+
+        for ($i = 0; $i < $iterations; $i++) {
+            $semaphore = $this->createZsetSemaphore(self::$redis, $key, $limit, 600);
+            if ($semaphore->acquire()) {
+                $successCount++;
+                $semaphores[] = $semaphore;
+            }
+        }
+
+        $endTime = microtime(true);
+        $totalTime = $endTime - $startTime;
+        $avgTime = ($totalTime / $iterations) * 1000; // 转换为毫秒
+
+        // 清理
+        foreach ($semaphores as $semaphore) {
+            $semaphore->release();
+        }
+
+        echo "\n=== ZsetSemaphore Acquire 性能测试 ===\n";
+        echo "总操作数: {$iterations}\n";
+        echo "成功数: {$successCount}\n";
+        echo "总耗时: " . number_format($totalTime, 4) . " 秒\n";
+        echo "平均耗时: " . number_format($avgTime, 2) . " 毫秒/次\n";
+        echo "吞吐量: " . number_format($iterations / $totalTime, 2) . " 操作/秒\n";
+
+        // 性能断言：平均耗时应该小于 2 毫秒（Lua 含 TYPE/清理/ZADD 等多条命令，含 token 生成）
+        // 注意：实际性能取决于网络延迟和 Redis 服务器性能
+        $this->assertLessThan(2.0, $avgTime, '平均耗时应该小于 2 毫秒');
+    }
+
+    /**
+     * 基准测试：ZsetSemaphore acquire-release 循环性能
+     */
+    public function testZsetAcquireReleaseCyclePerformance()
+    {
+        $key = $this->generateTestKey('test:semaphore:perf:zset:cycle');
+        $limit = 10;
+        $cycles = 500;
+
+        $semaphore = $this->createZsetSemaphore(self::$redis, $key, $limit, 600);
+
+        $startTime = microtime(true);
+
+        for ($i = 0; $i < $cycles; $i++) {
+            $semaphore->acquire();
+            $semaphore->release();
+        }
+
+        $endTime = microtime(true);
+        $totalTime = $endTime - $startTime;
+        $avgTime = ($totalTime / $cycles) * 1000; // 转换为毫秒
+
+        echo "\n=== ZsetSemaphore Acquire-Release 循环性能测试 ===\n";
+        echo "循环次数: {$cycles}\n";
+        echo "总耗时: " . number_format($totalTime, 4) . " 秒\n";
+        echo "平均耗时: " . number_format($avgTime, 2) . " 毫秒/循环\n";
+        echo "吞吐量: " . number_format($cycles / $totalTime, 2) . " 循环/秒\n";
+
+        // 性能断言：平均耗时应该小于 3 毫秒（acquire + release 两次操作，阈值对齐现有循环用例）
+        // 注意：实际性能取决于网络延迟和 Redis 服务器性能
+        $this->assertLessThan(3.0, $avgTime, '平均耗时应该小于 3 毫秒');
+    }
+
+    /**
+     * 基准测试：ZsetSemaphore 心跳节流收益
+     *
+     * Consumer 每条消息/每次 wait 都会调 heartbeat；节流窗口内（ttl/3）直接本地返回不打 Redis。
+     * 若未节流，1000 次真实 eval 本地连接至少数百毫秒；节流后应接近 0。
+     */
+    public function testZsetHeartbeatThrottlePerformance()
+    {
+        $key = $this->generateTestKey('test:semaphore:perf:zset:throttle');
+        $iterations = 1000;
+
+        $semaphore = $this->createZsetSemaphore(self::$redis, $key, 10, 600); // ttl=600 → interval=200 秒
+        $this->assertTrue($semaphore->acquire(), '获取应该成功');
+        $lastHeartbeatAt = $this->getInaccessibleProperty($semaphore, 'lastHeartbeatAt');
+
+        $startTime = microtime(true);
+        for ($i = 0; $i < $iterations; $i++) {
+            $semaphore->heartbeat();
+        }
+        $endTime = microtime(true);
+        $totalTime = ($endTime - $startTime) * 1000; // 转换为毫秒
+
+        echo "\n=== ZsetSemaphore 心跳节流性能测试 ===\n";
+        echo "心跳调用次数: {$iterations}（节流窗口内）\n";
+        echo "总耗时: " . number_format($totalTime, 2) . " 毫秒\n";
+        echo "平均耗时: " . number_format($totalTime / $iterations, 4) . " 毫秒/次（纯本地时间比较，0 次 Redis 调用）\n";
+
+        // 1000 次心跳全部被本地节流拦截，总耗时应远小于 50 毫秒
+        $this->assertLessThan(50.0, $totalTime, '节流窗口内的心跳调用应接近零开销');
+
+        // 节流不应推进心跳时钟（未发生真实续期）
+        $this->assertEquals($lastHeartbeatAt, $this->getInaccessibleProperty($semaphore, 'lastHeartbeatAt'));
+
+        // 清理
+        $semaphore->release();
     }
 }

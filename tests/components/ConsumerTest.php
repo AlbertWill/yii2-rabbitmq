@@ -680,6 +680,66 @@ class ConsumerTest extends TestCase
     }
 
     /**
+     * 启动阶段就失败（连不上 MQ、声明拓扑或订阅被拒）：名额必须在异常抛出前释放。
+     * 否则名额被已经退出的进程占到 ttl 过期，等待名额的进程这段时间内启动不了
+     *
+     * @dataProvider checkSetupFailures
+     * @param \Throwable $exception
+     */
+    public function testSetupFailureReleasesSemaphore(\Throwable $exception)
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $channel->expects($this->once())
+            ->method('basic_consume')
+            ->willThrowException($exception);
+        // 订阅就失败了，不应该进入消费循环
+        $channel->expects($this->never())
+            ->method('wait');
+        $connection->method('channel')
+            ->willReturn($channel);
+        $routing = $this->createMock(Routing::class);
+        $routing->expects($this->once())
+            ->method('declareAll');
+        $logger = $this->createSilentLogger();
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())
+            ->method('acquire_wait')
+            ->willReturn(true);
+        // 已经拿到名额、但启动就失败了：必须释放一次
+        $semaphore->expects($this->once())
+            ->method('release');
+        // 还没进入消费循环，不应该发心跳
+        $semaphore->expects($this->never())
+            ->method('heartbeat');
+
+        $consumer = new Consumer($connection, $routing, $logger, true, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+
+        try {
+            $consumer->consume();
+            $this->fail('setup() 的异常应当原样抛出');
+        } catch (\Throwable $e) {
+            $this->assertSame($exception, $e);
+        }
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'));
+    }
+
+    public function checkSetupFailures() : array
+    {
+        return [
+            'connection failure' => [new \PhpAmqpLib\Exception\AMQPIOException('stream_socket_client(): Unable to connect')],
+            'not an Exception' => [new \Error('setup exploded')],
+        ];
+    }
+
+    /**
      * 测试连接断开重连 - 验证异常处理和重连逻辑
      * 由于重连逻辑复杂，这里主要测试 waitForMessage 方法对连接异常的处理
      */
@@ -1050,5 +1110,124 @@ class ConsumerTest extends TestCase
             $result = $this->invokeMethod($consumer, 'waitForMessage', []);
             $this->assertTrue($result['needContinue'], 'Should continue loop after handling ' . get_class($exception) . ' (will call wait again in next iteration)');
         }
+    }
+    /**
+     * 创建一个发往 broker 的调用都会被记录的消费者（$calls 里是 [方法名, 参数]）
+     *
+     * @param array $calls
+     * @param bool $autoDeclare
+     * @return array [Consumer, AMQPChannel]
+     */
+    private function createConsumerWithRecordingChannel(array &$calls, bool $autoDeclare = false): array
+    {
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        foreach (['basic_ack', 'basic_reject', 'basic_consume', 'basic_cancel', 'basic_publish'] as $method) {
+            $channel->method($method)->willReturnCallback(function (...$args) use (&$calls, $method) {
+                $calls[] = [$method, $args];
+            });
+        }
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel'])
+            ->getMock();
+        $connection->method('channel')
+            ->willReturn($channel);
+        // 事件通过 Yii::$app->rabbitmq 触发，这里只需要一个普通的 Component
+        $this->mockApplication(['components' => ['rabbitmq' => ['class' => \yii\base\Component::class]]]);
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createSilentLogger(), $autoDeclare);
+
+        return [$consumer, $channel];
+    }
+
+    /**
+     * 回调的返回值决定消息在 broker 上的去向：确认、拒绝丢弃，或者拒绝并重新入队
+     *
+     * @dataProvider checkProcessFlags
+     * @param mixed $processFlag
+     * @param string $expectedMethod
+     * @param array $expectedArgs
+     */
+    public function testSendResultMapsCallbackResultToBrokerMethod($processFlag, $expectedMethod, array $expectedArgs)
+    {
+        $calls = [];
+        [$consumer, $channel] = $this->createConsumerWithRecordingChannel($calls);
+        $msg = new AMQPMessage('Test message');
+        $msg->delivery_info = ['channel' => $channel, 'delivery_tag' => 42];
+
+        $this->invokeMethod($consumer, 'sendResult', [$msg, $processFlag]);
+
+        // mock 记录下来的参数带有方法的默认值（如 basic_ack 的 $multiple），只比较扩展显式传入的部分
+        $this->assertCount(1, $calls);
+        $this->assertSame($expectedMethod, $calls[0][0]);
+        $this->assertSame($expectedArgs, array_slice($calls[0][1], 0, count($expectedArgs)));
+    }
+
+    public function checkProcessFlags() : array
+    {
+        return [
+            'MSG_ACK' => [ConsumerInterface::MSG_ACK, 'basic_ack', [42]],
+            'true' => [true, 'basic_ack', [42]],
+            'null (callback without return)' => [null, 'basic_ack', [42]],
+            'MSG_REJECT' => [ConsumerInterface::MSG_REJECT, 'basic_reject', [42, false]],
+            'MSG_REQUEUE' => [ConsumerInterface::MSG_REQUEUE, 'basic_reject', [42, true]],
+            'false' => [false, 'basic_reject', [42, true]],
+        ];
+    }
+
+    /**
+     * 回调抛异常时消息不能被确认：它保持未确认状态，等连接断开后由 broker 重新投递
+     */
+    public function testFailedMessageIsLeftUnacknowledged()
+    {
+        $calls = [];
+        [$consumer, $channel] = $this->createConsumerWithRecordingChannel($calls);
+        $consumer->setProceedOnException(false);
+        $msg = new AMQPMessage('Test message');
+        $msg->delivery_info = ['channel' => $channel, 'delivery_tag' => 42];
+
+        try {
+            $this->invokeMethod($consumer, 'onReceive', [$msg, 'test-queue', function () {
+                throw new \RuntimeException('callback failed');
+            }]);
+            $this->fail('回调的异常应当原样抛出');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('callback failed', $e->getMessage());
+        }
+
+        $this->assertSame([], $calls, '失败的消息既不能 ack 也不能 reject');
+        $this->assertSame(0, $consumer->getConsumed());
+    }
+
+    /**
+     * 指定消息数量上限（控制台的 -m 选项）：消费够数量后取消订阅并退出
+     */
+    public function testConsumeStopsAfterMessageLimit()
+    {
+        $calls = [];
+        [$consumer, $channel] = $this->createConsumerWithRecordingChannel($calls);
+        $callback = $this->createMock(ConsumerInterface::class);
+        $callback->expects($this->exactly(2))
+            ->method('execute')
+            ->willReturn(ConsumerInterface::MSG_ACK);
+        $consumer->setQueues(['test-queue' => [$callback, 'execute']]);
+
+        // basic_consume() 的第 7 个参数是消费者注册给 php-amqplib 的回调，模拟 broker 投递时就调用它
+        $deliver = null;
+        $channel->method('basic_consume')->willReturnCallback(function (...$args) use (&$deliver) {
+            $deliver = $args[6];
+        });
+        $channel->method('wait')->willReturnCallback(function () use ($channel, &$deliver, &$calls) {
+            $msg = new AMQPMessage('payload');
+            $msg->delivery_info = ['channel' => $channel, 'delivery_tag' => count($calls)];
+            $deliver($msg);
+        });
+        // 订阅保持非空：循环只能靠消息数量上限退出，而不是靠订阅被清空
+        $channel->callbacks = ['tag' => 'callback'];
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $consumer->consume(2));
+        $this->assertSame(2, $consumer->getConsumed());
+        $this->assertSame(['basic_consume', 'basic_ack', 'basic_ack', 'basic_cancel'], array_column($calls, 0));
     }
 }

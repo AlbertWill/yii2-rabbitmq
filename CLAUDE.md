@@ -1,0 +1,73 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+Maintained fork of `mikemadisonweb/yii2-rabbitmq` — a Yii2 extension providing RabbitMQ producers/consumers, adding multi-connection registration fixes, Redis-based semaphore concurrency limits, and worker-process robustness (signal handling, reconnect retry). The package is named `albertwill/yii2-rabbitmq`, but **all code keeps the original `mikemadisonweb\rabbitmq` namespace** — search by that namespace, not the package name.
+
+The repo is developed in-place inside the `yii2-dev` app's `vendor/` directory. It has its own gitignored `vendor/`; `tests/bootstrap.php` prefers the local vendor and falls back to the outer project's vendor, so tests run standalone or nested.
+
+## Commands
+
+```bash
+composer install --no-interaction    # deps (local vendor/ already present on this machine)
+
+# Run all tests (from repo root)
+php vendor/bin/phpunit
+
+# Run without coverage (faster; phpunit.xml.dist otherwise always writes clover logs)
+php vendor/bin/phpunit --no-coverage
+
+# Single file / single test method
+php vendor/bin/phpunit tests/components/ConsumerTest.php
+php vendor/bin/phpunit --filter testConsume tests/components/ConsumerTest.php
+```
+
+No lint script, no Makefile. PHPUnit 9.5, PHP >= 7.1 (dev machine runs 7.4).
+
+### Live-service tests & env vars
+
+Unit tests are fully mocked and need nothing. Integration/benchmark tests connect to real RabbitMQ/Redis and **auto-skip** when unavailable — a green run may mean skipped integration tests; use `PHPUNIT_VERBOSE=1` to see skip reasons.
+
+- Connection config priority: `tests/config.local.php` (gitignored; template `tests/config.local.php.example`) → env vars → defaults.
+- Env vars: `RABBITMQ_HOST/PORT/USER/PASSWORD/VHOST`, `REDIS_HOST/PORT/DATABASE/PASSWORD`.
+- `SKIP_CLEANUP_QUEUES_EXCHANGES=1` keeps integration test queues/exchanges for inspection.
+- `tests/config.local.php` contains real credentials — never commit, quote, or log them.
+
+## Architecture
+
+Two root classes wire everything into Yii2:
+
+- **`Configuration.php`** — registered as app component `rabbitmq`. Holds the user config sections (`connections`, `exchanges`, `queues`, `bindings`, `producers`, `consumers`, `logger`, `semaphore`), validates them, merges with the `DEFAULTS` const lazily, and exposes DIC factory getters. Service names: `rabbit_mq.connection.%s` / `rabbit_mq.consumer.%s` / `rabbit_mq.producer.%s` / `rabbit_mq.routing.%s` and `rabbit_mq.logger`.
+- **`DependencyInjection.php`** — auto-bootstrapped via composer `extra.bootstrap`. Registers the Logger, one lazy connection + Routing singleton per connection, and Producer/Consumer singletons. Fork-specific: `getRoutingConfigByConnName()` isolates queues/exchanges/bindings per connection (the multi-connection fix); `createSemaphore()` merges global `semaphore` config with per-consumer overrides and builds the Redis key `rabbitmq:semaphore:{Yii::$app->id}:{consumer_name}` (null when limit <= 0); static `renewConnection()` re-registers the connection singleton (used by Producer reconnect).
+
+### Consumer lifecycle (`components/Consumer.php` — the core file)
+
+`consume()` flow: `acquireSemaphore()` (blocking wait loop; a signal interrupt exits cleanly) → `setup()` (auto-declare, QoS, basic_consume) → `waitForMessage()` loop with `pcntl_signal_dispatch()` → `finally { releaseSemaphore() }`.
+
+- Callbacks implement `ConsumerInterface::execute(AMQPMessage $msg)` returning `MSG_ACK` / `MSG_REJECT` (drop) / `MSG_REQUEUE`; exceptions are rethrown unless `proceed_on_exception`.
+- Signals (registered by the console controller): SIGTERM/SIGINT → stop; SIGHUP → restart with connection renewal but **semaphore preserved**. `heartbeatSemaphore()` refreshes the TTL after each wait.
+- Reconnect: `waitForMessage()` classifies closed-connection vs closed-channel exceptions into `mqClosedException()` (retry loop bounded by `max_reconnect_attempts`, `reconnect_delay`) and `channelClosedException()` (fresh channel + re-setup).
+
+### Semaphores (`components/semaphore/`)
+
+Redis-backed consumer concurrency limits. Abstract `Semaphore` provides Lua execution (`yii\redis\Connection::eval`), retry-on-SocketException, and `acquire_wait()` (jittered retries on `acquire_sleep`, minimum 1s, signal-interruptible). Two implementations: `ZsetSemaphore` (**default**; ZSET member=token, score=expiry timestamp, Redis `TIME` as unified clock — crashed slots auto-recycled after `ttl` by `ZREMRANGEBYSCORE` on acquire, heartbeat throttled to once per `ttl/3`, red warning on lost slot, key fallback `EXPIRE ttl*2`, auto-migrates legacy SET keys left by the removed `HashSemaphore`) and `IncrSemaphore` (INCR counter — lower overhead, no per-instance tracking). `HashSemaphore` was **removed** (whole-key TTL renewed by any live heartbeat meant crashed tokens never recycled); configuring it now fails validation. `ttl` must exceed max single-message processing time under Zset (no heartbeat while a callback runs). Switching implementations is a breaking key-type change — see README's Migration Guide. Sizing guidance lives in README.md's semaphore chapter.
+
+### Supporting pieces
+
+- `controllers/RabbitMQController.php` — console commands: `consume`, `restart-consume`, `publish` (STDIN), `declare-all/-exchange/-queue`, `delete-*`, `purge-queue`; registers the pcntl signal handlers.
+- `components/Producer.php` — publish with one reconnect-and-retry on recoverable failures; non-string payloads auto-serialized under the `rabbitmq.serialized` header.
+- `events/` — `before/after_consume` and `before/after_publish` events triggered on `Yii::$app->rabbitmq`, configured via `'on before_consume' => ...`.
+- `helpers/CreateUnitHelper.php`, `models/RabbitPublishError.php`, `migrations/` — systemd unit generation for daemons, and failed-publish persistence with cron re-publish (documented in `README_advanced.md`, Chinese).
+
+### Documentation triad
+
+`README.md` = current API reference (config format, full options dump mirroring `Configuration::DEFAULTS`, breaking changes vs 1.x). `README_v1.md` = legacy 1.x API, historical only. `README_advanced.md` (Chinese) = advanced ops. Comments, commit messages, and test docs are largely Chinese.
+
+## Testing conventions
+
+- `tests/TestCase.php` is the base class: mock console app, reflection helpers, `loadExtension()` (required whenever a test touches `Yii::$container` singletons), `createSilentLogger()`.
+- **Integration tests must recycle data**: record created queues/exchanges/Redis keys in static arrays and delete them in `tearDownAfterClass` (see `IntegrationRabbitMQTest`); new integration tests follow that pattern.
+- `tests/components/semaphore/PerformanceSemaphoreTest.php` is a timing benchmark (~5s, acquire/release loops) — inherently load-sensitive; treat threshold flakiness as machine load before suspecting a code bug.
+- `tests/TEST_COVERAGE_REPORT.md` (Chinese) documents suite scope.

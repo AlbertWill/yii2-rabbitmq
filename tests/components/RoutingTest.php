@@ -2,11 +2,11 @@
 
 namespace mikemadisonweb\rabbitmq\tests\components;
 
+use mikemadisonweb\rabbitmq\components\NamedConnection;
 use mikemadisonweb\rabbitmq\exceptions\RuntimeException;
 use mikemadisonweb\rabbitmq\Configuration;
 use mikemadisonweb\rabbitmq\tests\TestCase;
 use PhpAmqpLib\Channel\AMQPChannel;
-use PhpAmqpLib\Connection\AMQPLazyConnection;
 use PhpAmqpLib\Exception\AMQPProtocolChannelException;
 
 class RoutingTest extends TestCase
@@ -66,7 +66,7 @@ class RoutingTest extends TestCase
                 ],
             ],
         ]);
-        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+        $connection = $this->getMockBuilder(NamedConnection::class)
             ->disableOriginalConstructor()
             ->setMethods(['channel'])
             ->getMock();
@@ -134,7 +134,7 @@ class RoutingTest extends TestCase
                 ],
             ],
         ]);
-        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+        $connection = $this->getMockBuilder(NamedConnection::class)
             ->disableOriginalConstructor()
             ->setMethods(['channel'])
             ->getMock();
@@ -202,7 +202,7 @@ class RoutingTest extends TestCase
                 ],
             ],
         ]);
-        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+        $connection = $this->getMockBuilder(NamedConnection::class)
             ->disableOriginalConstructor()
             ->setMethods(['channel'])
             ->getMock();
