@@ -24,3 +24,9 @@ tests/config.local.php
 
 # 本机的验证环境（含镜像地址和账号密码），不提交
 docker/
+
+# 忽略claude目录
+.claude/
+
+openspec/
+
