@@ -366,7 +366,7 @@ Semaphore is a distributed concurrency control mechanism that uses Redis to coor
    - **Requires Redis Server 5.0 or newer**: its Lua scripts call `TIME` before writing. Older servers replicate scripts verbatim by default and reject that with `Write commands not allowed after non deterministic commands`, so both `acquire` and `heartbeat` fail. `IncrSemaphore` has no such requirement
    - Observability: `ZRANGE rabbitmq:semaphore:{app_id}:{consumer} 0 -1 WITHSCORES` shows each holder and its expiry timestamp
    - When a slot is lost (token expired), a red warning is printed and the process keeps consuming unprotected — restart the consumer when you see it
-   - **Constraint**: `ttl` must be greater than the maximum processing time of a single message (no heartbeat is sent while a message callback runs), otherwise the slot may expire mid-task and briefly exceed the limit
+   - **Constraint**: `ttl` must be at least 1.5× the maximum processing time of a single message. No heartbeat is sent while a callback runs, and the last heartbeat before it may be up to `ttl/3` old (heartbeats are throttled), so the slot expires mid-task as soon as "time since the last heartbeat + processing time" reaches `ttl` — briefly exceeding the limit. With the default 300s, keep single messages under about 200s
    - **Constraint**: heartbeats are only sent when `wait()` returns, so `idle_timeout` must stay well below `ttl` (the defaults, 60s and 300s, are fine). A consumer that blocks indefinitely (`idle_timeout = 0`) never heartbeats while idle and will lose its slot
 
 2. **IncrSemaphore** (Better performance)
@@ -394,7 +394,7 @@ Read this before upgrading a deployment that ran the old (`HashSemaphore`, Redis
 | `type` | string | `ZsetSemaphore::class` | Semaphore implementation class (`ZsetSemaphore::class` or `IncrSemaphore::class`; `HashSemaphore` was removed) |
 | `redis_component_name` | string | `'redis'` | Name of the Redis component in Yii2 application |
 | `limit` | int | `-1` | Maximum concurrent consumer instances. When `<= 0`, semaphore is disabled |
-| `ttl` | int | `300` | Time-to-live in seconds. For `ZsetSemaphore` it must exceed the maximum processing time of a single message (no heartbeat while a callback runs) |
+| `ttl` | int | `300` | Time-to-live in seconds. For `ZsetSemaphore` it must be at least 1.5× the maximum processing time of a single message (no heartbeat while a callback runs, and the last one may be up to `ttl/3` old) — about 200s per message with the default |
 | `acquire_sleep` | int | `30` | Sleep interval (seconds) when semaphore acquisition fails. Minimum value is 1 |
 
 **Semaphore Key Format:**

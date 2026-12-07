@@ -40,7 +40,7 @@ class ZsetSemaphore extends Semaphore
      * @param string $key 信号量 key（由 yii2-rabbitmq 按 app_id+consumer 生成）
      * @param int $limit 全集群最大并发消费者数
      * @param Logger $logger 日志
-     * @param int $ttl 名额存活秒数；须大于单条消息最大处理时长，否则长任务期间可能短暂超限
+     * @param int $ttl 名额存活秒数；须不小于单条消息最大处理时长的 1.5 倍（回调执行期间不续期，且上一次心跳可能已是 ttl/3 之前），否则长任务期间可能短暂超限
      * @param int $acquireSleep 抢锁失败后的重试间隔（秒）
      */
     public function __construct(Connection $redis, string $key, int $limit, Logger $logger, int $ttl = 600, int $acquireSleep = 60)
