@@ -37,6 +37,14 @@ abstract class Semaphore
     protected $acquireSleep;
 
     /**
+     * @var int 续期检查间隔（秒）：ttl/3，至少 1 秒
+     *
+     * 持有名额的进程至少每隔这么久要调用一次 heartbeat()，名额才不会过期。
+     * 心跳的节流窗口和 Consumer 单次 wait() 的最长等待（见 Consumer::getWaitTimeout()）都用这个值
+     */
+    protected $heartbeatInterval;
+
+    /**
      * @var int Redis 连接失败时的最大重试次数
      */
     protected $maxRetries = 3;
@@ -68,6 +76,8 @@ abstract class Semaphore
         $this->logger = $logger;
         $this->ttl = $ttl;
         $this->acquireSleep = $acquireSleep;
+        // 节流窗口取 ttl/3，至少 1 秒：保证过期前必刷新，又压低 Redis QPS
+        $this->heartbeatInterval = max(1, (int)floor($ttl / 3));
     }
 
     /**
@@ -143,6 +153,14 @@ abstract class Semaphore
      * 心跳刷新 TTL（可选）
      */
     abstract public function heartbeat(): void;
+
+    /**
+     * @return int 续期检查间隔（秒），见 $heartbeatInterval
+     */
+    public function getHeartbeatInterval(): int
+    {
+        return $this->heartbeatInterval;
+    }
 
     /**
      * 执行 Lua 脚本的辅助方法

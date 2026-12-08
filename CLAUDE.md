@@ -24,7 +24,7 @@ php vendor/bin/phpunit tests/components/ConsumerTest.php
 php vendor/bin/phpunit --filter testConsume tests/components/ConsumerTest.php
 ```
 
-No lint script, no Makefile. PHPUnit 9.5, PHP >= 7.1 (dev machine runs 7.4).
+No lint script, no Makefile. PHPUnit 9.5, PHP >= 7.1 (the dev machine has MAMP PHP 8.5.12 as the default `php` in interactive shells and 7.4.33 alongside — check `php -v` before reporting a version, non-interactive shells may resolve to 7.4.33; pass the full binary path to pick one).
 
 ### Live-service tests & env vars
 
@@ -47,7 +47,7 @@ Two root classes wire everything into Yii2:
 `consume()` flow: `acquireSemaphore()` (blocking wait loop; a signal interrupt exits cleanly) → `setup()` (auto-declare, QoS, basic_consume) → `waitForMessage()` loop with `pcntl_signal_dispatch()` → `finally { releaseSemaphore() }`.
 
 - Callbacks implement `ConsumerInterface::execute(AMQPMessage $msg)` returning `MSG_ACK` / `MSG_REJECT` (drop) / `MSG_REQUEUE`; exceptions are rethrown unless `proceed_on_exception`.
-- Signals (registered by the console controller): SIGTERM/SIGINT → stop; SIGHUP → restart with connection renewal but **semaphore preserved**. `heartbeatSemaphore()` refreshes the TTL after each wait.
+- Signals (registered by the console controller): SIGTERM/SIGINT → stop; SIGHUP → restart with connection renewal but **semaphore preserved**. `heartbeatSemaphore()` refreshes the TTL after each wait. Fool-proofing: a slot holder's single `wait()` never exceeds the semaphore's renew interval (`Semaphore::getHeartbeatInterval()`, `ttl/3`); a longer or zero `idle_timeout` is waited in slices, renewing after each, while the idle timeout itself is still judged against `idle_timeout` via `lastActivityAt` — so `ttl` shorter than `idle_timeout` cannot lose the slot while idle.
 - Reconnect: `waitForMessage()` classifies closed-connection vs closed-channel exceptions into `mqClosedException()` (retry loop bounded by `max_reconnect_attempts`, `reconnect_delay`) and `channelClosedException()` (fresh channel + re-setup).
 
 ### Semaphores (`components/semaphore/`)

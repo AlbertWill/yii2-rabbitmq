@@ -367,7 +367,7 @@ Semaphore is a distributed concurrency control mechanism that uses Redis to coor
    - Observability: `ZRANGE rabbitmq:semaphore:{app_id}:{consumer} 0 -1 WITHSCORES` shows each holder and its expiry timestamp
    - When a slot is lost (token expired), a red warning is printed and the process keeps consuming unprotected — restart the consumer when you see it
    - **Constraint**: `ttl` must be at least 1.5× the maximum processing time of a single message. No heartbeat is sent while a callback runs, and the last heartbeat before it may be up to `ttl/3` old (heartbeats are throttled), so the slot expires mid-task as soon as "time since the last heartbeat + processing time" reaches `ttl` — briefly exceeding the limit. With the default 300s, keep single messages under about 200s
-   - **Constraint**: heartbeats are only sent when `wait()` returns, so `idle_timeout` must stay well below `ttl` (the defaults, 60s and 300s, are fine). A consumer that blocks indefinitely (`idle_timeout = 0`) never heartbeats while idle and will lose its slot
+   - **Fool-proofing**: a slot holder never waits in a single `wait()` call for longer than `ttl/3`, whatever `idle_timeout` is. When `idle_timeout` is longer than that — or `0`, i.e. wait indefinitely — the wait is split into `ttl/3` slices and the slot is renewed after each one, while `idle_timeout` keeps its meaning (the idle log and `idle_timeout_exit_code` only kick in once no message has arrived for `idle_timeout` seconds). `ttl` and `idle_timeout` can therefore be combined freely: a short `ttl` next to a long `idle_timeout` (e.g. 30s and 60s) no longer loses the slot as soon as the queue is idle
 
 2. **IncrSemaphore** (Better performance)
    - Uses Redis INCR/DECR to maintain a simple counter

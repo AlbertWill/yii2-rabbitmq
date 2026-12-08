@@ -72,6 +72,9 @@ class Consumer extends BaseRabbitMQ
     /** @var bool 是否已启动消费（已调用 startConsuming） */
     private $consumingStarted = false;
 
+    /** @var float 最近一次活动（开始消费或处理完一条消息）的时刻，用来判断是否空闲满 idle_timeout */
+    private $lastActivityAt = 0.0;
+
     /**
      * @param AbstractConnection $conn
      * @param Routing $routing
@@ -419,6 +422,8 @@ class Consumer extends BaseRabbitMQ
             );
         }
         $this->consumingStarted = true;
+        // （重新）开始消费，空闲时间从这里算起
+        $this->lastActivityAt = microtime(true);
     }
 
     /**
@@ -672,19 +677,31 @@ class Consumer extends BaseRabbitMQ
     {
         $needContinue = true;  // 默认需要 continue（异常情况跳过后续代码）
         $exitCode = null;
+        [$waitTimeout, $sliced] = $this->getWaitTimeout();
 
         try {
-            $this->getChannel()->wait(null, false, $this->getIdleTimeout());
+            $this->getChannel()->wait(null, false, $waitTimeout);
 
+            // wait() 在回调执行完才返回：收到消息就算一次活动，空闲时间从这里重新算
+            $this->lastActivityAt = microtime(true);
             // wait() 正常返回后调用心跳刷新信号量 TTL
             $this->heartbeatSemaphore();
             // 正常返回时，不需要 continue，继续执行后续代码
             $needContinue = false;
         } catch (AMQPTimeoutException $e) {
-            $this->logger->logDebug("idle超时[" . get_class($e) . "]:" . $e->getMessage());
-
             // wait() 超时后调用心跳刷新信号量 TTL
             $this->heartbeatSemaphore();
+
+            // 分段等待时，中途醒来只是为了续期：空闲还没满 idle_timeout，不打日志、不退出，回去接着等
+            if ($sliced && !$this->isIdleTimeoutReached()) {
+                return ['needContinue' => true, 'exitCode' => null];
+            }
+            if ($sliced) {
+                // 空闲超时处理过了（没配退出码就继续等），空闲时间重新开始计
+                $this->lastActivityAt = microtime(true);
+            }
+
+            $this->logger->logDebug("idle超时[" . get_class($e) . "]:" . $e->getMessage());
 
             // 指定了退出码，返回退出码（不继续循环）
             if (null !== $this->getIdleTimeoutExitCode()) {
@@ -708,6 +725,74 @@ class Consumer extends BaseRabbitMQ
         }
 
         return ['needContinue' => $needContinue, 'exitCode' => $exitCode];
+    }
+
+    /**
+     * 本轮 wait() 的超时时间（秒），以及是否处于分段等待
+     *
+     * 防呆：持有信号量名额时，单次等待最长不超过「续期检查间隔」（ttl/3）。
+     * idle_timeout 比它长或为 0（不限时）的话就分段等待，每段醒来续一次期再接着等，
+     * 这样 ttl 配得再短、idle_timeout 配得再长，也不会因为队列空闲、迟迟不醒而来不及续期，把名额弄丢。
+     * 分段等待不改变 idle_timeout 的含义：要空闲满 idle_timeout 才算空闲超时（见 isIdleTimeoutReached()）
+     *
+     * @return array{0: mixed, 1: bool} [超时时间, 是否分段等待]
+     */
+    private function getWaitTimeout(): array
+    {
+        $idleSeconds = $this->getIdleSeconds();
+        $renewInterval = $this->holdsSemaphore() ? $this->semaphore->getHeartbeatInterval() : 0;
+
+        // 没持有名额、idle_timeout 本来就不超过续期检查间隔：照原样等
+        if ($renewInterval <= 0 || ($idleSeconds > 0 && $idleSeconds <= $renewInterval)) {
+            return [$this->getIdleTimeout(), false];
+        }
+        // idle_timeout 不限时：每一段都等满一个续期检查间隔
+        if ($idleSeconds <= 0) {
+            return [$renewInterval, true];
+        }
+
+        // 这一段只等到下一个续期检查点或者 idle_timeout 到点，取更早的那个。
+        // 留 10 毫秒下限：wait() 的超时传 0 表示不限时，不能让它变成 0
+        $idleLeft = $idleSeconds - $this->getIdleFor();
+
+        return [max(0.01, min($renewInterval, $idleLeft)), true];
+    }
+
+    /**
+     * 是否已经空闲满 idle_timeout
+     * 留 5 毫秒容差：最后一段的时长是按剩余空闲时间算的，浮点误差可能让实际等待差一点点
+     */
+    private function isIdleTimeoutReached(): bool
+    {
+        $idleSeconds = $this->getIdleSeconds();
+
+        return $idleSeconds > 0 && $this->getIdleFor() >= $idleSeconds - 0.005;
+    }
+
+    /**
+     * idle_timeout 换算成秒；没配置或为 0（不限时）时是 0.0
+     */
+    private function getIdleSeconds(): float
+    {
+        $idleTimeout = $this->getIdleTimeout();
+
+        return is_numeric($idleTimeout) ? max(0.0, (float)$idleTimeout) : 0.0;
+    }
+
+    /**
+     * 距最近一次活动（开始消费或处理完一条消息）过了多少秒
+     */
+    private function getIdleFor(): float
+    {
+        return microtime(true) - $this->lastActivityAt;
+    }
+
+    /**
+     * 当前是否持有信号量名额
+     */
+    private function holdsSemaphore(): bool
+    {
+        return $this->semaphore !== null && $this->semaphoreAcquired;
     }
 
     /**
@@ -743,7 +828,7 @@ class Consumer extends BaseRabbitMQ
      */
     private function releaseSemaphore(): void
     {
-        if ($this->semaphore === null || !$this->semaphoreAcquired) {
+        if (!$this->holdsSemaphore()) {
             return;
         }
 
@@ -768,7 +853,7 @@ class Consumer extends BaseRabbitMQ
      */
     private function heartbeatSemaphore(): void
     {
-        if ($this->semaphore === null || !$this->semaphoreAcquired) {
+        if (!$this->holdsSemaphore()) {
             return;
         }
 

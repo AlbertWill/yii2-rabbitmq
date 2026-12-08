@@ -237,8 +237,9 @@ class ZsetSemaphoreTest extends TestCase
         $redis->expects($this->never())
             ->method('__call');
 
-        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600); // ttl=600 → interval=200
-        $this->setInaccessibleProperty($semaphore, 'lastHeartbeatAt', time());
+        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600);
+        // 差 2 秒不满一个续期检查间隔（留 2 秒余量，避免跨秒时偶发失败）：跳过
+        $this->setInaccessibleProperty($semaphore, 'lastHeartbeatAt', time() - ($this->getInaccessibleProperty($semaphore, 'heartbeatInterval') - 2));
 
         $semaphore->heartbeat();
     }
@@ -251,30 +252,13 @@ class ZsetSemaphoreTest extends TestCase
             ->with('eval', $this->anything())
             ->willReturn(1);
 
-        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600); // ttl=600 → interval=200
-        // 上次心跳在 202 秒前，已超过窗口
-        $this->setInaccessibleProperty($semaphore, 'lastHeartbeatAt', time() - 202);
+        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600);
+        // 上次心跳刚好在一个续期检查间隔之前：续期
+        $this->setInaccessibleProperty($semaphore, 'lastHeartbeatAt', time() - $this->getInaccessibleProperty($semaphore, 'heartbeatInterval'));
 
         $semaphore->heartbeat();
 
         $this->assertGreaterThanOrEqual(time() - 1, $this->getInaccessibleProperty($semaphore, 'lastHeartbeatAt'));
-    }
-
-    public function testHeartbeatIntervalDerivedFromTtl()
-    {
-        $redis = $this->createRedisMock();
-
-        // ttl=600 → floor(600/3)=200
-        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600);
-        $this->assertEquals(200, $this->getInaccessibleProperty($semaphore, 'heartbeatInterval'));
-
-        // ttl=2 → floor(2/3)=0，最小值保护为 1
-        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 2);
-        $this->assertEquals(1, $this->getInaccessibleProperty($semaphore, 'heartbeatInterval'));
-
-        // ttl=3 → floor(3/3)=1
-        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 3);
-        $this->assertEquals(1, $this->getInaccessibleProperty($semaphore, 'heartbeatInterval'));
     }
 
     public function testHeartbeatLuaScriptAndArgs()
@@ -462,8 +446,8 @@ class ZsetSemaphoreTest extends TestCase
         $this->assertNotEmpty($token);
         $this->assertEquals(16, strlen($token));
 
-        // 心跳节流窗口 = floor(ttl/3)
-        $this->assertEquals(100, $this->getInaccessibleProperty($semaphore, 'heartbeatInterval'));
+        // 心跳节流窗口 = 续期检查间隔 = floor(ttl/3)，在基类构造函数里赋值
+        $this->assertSame(100, $this->getInaccessibleProperty($semaphore, 'heartbeatInterval'));
 
         // 初始时钟状态
         $this->assertEquals(0, $this->getInaccessibleProperty($semaphore, 'lastHeartbeatAt'));

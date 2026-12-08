@@ -269,6 +269,19 @@ class SemaphoreTest extends TestCase
         $this->assertFalse($result, '等待被信号打断时应返回 false');
     }
 
+    /**
+     * 续期检查间隔默认是 ttl/3（至少 1 秒）：Consumer 按它决定单次 wait() 最长等多久
+     */
+    public function testHeartbeatIntervalIsThirdOfTtl()
+    {
+        $redis = $this->createMock(Connection::class);
+
+        foreach ([600 => 200, 30 => 10, 2 => 1, 1 => 1] as $ttl => $expected) {
+            $semaphore = $this->createTestSemaphore($redis, 'test:key', 10, $ttl);
+            $this->assertSame($expected, $semaphore->getHeartbeatInterval(), "ttl 为 {$ttl} 秒时");
+        }
+    }
+
     public function testExecuteWithRetryNonSocketException()
     {
         $redis = $this->getMockBuilder(Connection::class)

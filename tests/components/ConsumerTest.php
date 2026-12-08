@@ -1112,6 +1112,21 @@ class ConsumerTest extends TestCase
         }
     }
     /**
+     * 创建一个 channel() 总是返回给定通道的连接 mock
+     */
+    private function mockConnectionWithChannel(AMQPChannel $channel): AMQPLazyConnection
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel'])
+            ->getMock();
+        $connection->method('channel')
+            ->willReturn($channel);
+
+        return $connection;
+    }
+
+    /**
      * 创建一个发往 broker 的调用都会被记录的消费者（$calls 里是 [方法名, 参数]）
      *
      * @param array $calls
@@ -1128,12 +1143,7 @@ class ConsumerTest extends TestCase
                 $calls[] = [$method, $args];
             });
         }
-        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
-            ->disableOriginalConstructor()
-            ->setMethods(['channel'])
-            ->getMock();
-        $connection->method('channel')
-            ->willReturn($channel);
+        $connection = $this->mockConnectionWithChannel($channel);
         // 事件通过 Yii::$app->rabbitmq 触发，这里只需要一个普通的 Component
         $this->mockApplication(['components' => ['rabbitmq' => ['class' => \yii\base\Component::class]]]);
         $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createSilentLogger(), $autoDeclare);
@@ -1229,5 +1239,161 @@ class ConsumerTest extends TestCase
         $this->assertSame(Controller::EXIT_CODE_NORMAL, $consumer->consume(2));
         $this->assertSame(2, $consumer->getConsumed());
         $this->assertSame(['basic_consume', 'basic_ack', 'basic_ack', 'basic_cancel'], array_column($calls, 0));
+    }
+
+    /**
+     * 创建一个持有信号量名额的消费者，模拟「队列一直没有消息」
+     *
+     * wait() 每次都超时，并按请求的超时时间把消费者的空闲时钟往前拨（不用真的等待），
+     * 请求的超时时间依次记进 $timeouts。$stopAfter 大于 0 时，等满这么多次后清空订阅，让 consume() 的循环结束
+     *
+     * @param int $interval 名额的续期检查间隔（ttl/3）
+     * @param array $timeouts
+     * @param int $stopAfter
+     * @param Logger|null $logger
+     * @return array [Consumer, Semaphore]
+     */
+    private function createConsumerHoldingSlot(int $interval, array &$timeouts, int $stopAfter = 0, ?Logger $logger = null): array
+    {
+        $consumer = null;
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        // 订阅不为空，consume() 才会进入消费循环
+        $channel->callbacks = ['tag' => 'callback'];
+        $channel->method('wait')->willReturnCallback(function ($allowedMethods, $nonBlocking, $timeout) use (&$timeouts, &$consumer, $channel, $stopAfter) {
+            $timeouts[] = $timeout;
+            // 模拟这一段等待真的过了 $timeout 秒
+            $this->setInaccessibleProperty($consumer, 'lastActivityAt', $this->getInaccessibleProperty($consumer, 'lastActivityAt') - $timeout);
+            if ($stopAfter > 0 && count($timeouts) >= $stopAfter) {
+                $channel->callbacks = [];
+            }
+            throw new AMQPTimeoutException('The connection timed out while awaiting incoming data');
+        });
+        $connection = $this->mockConnectionWithChannel($channel);
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->method('getHeartbeatInterval')
+            ->willReturn($interval);
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $logger ?: $this->createSilentLogger(), false, $semaphore);
+        $consumer->setQueues(['test-queue' => 'callback']);
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+
+        return [$consumer, $semaphore];
+    }
+
+    /**
+     * 创建一个只统计「idle超时」日志条数的 Logger
+     */
+    private function createIdleLogCounter(array &$idleLogs): Logger
+    {
+        $logger = $this->createMock(Logger::class);
+        $logger->method('logDebug')
+            ->willReturnCallback(function ($message) use (&$idleLogs) {
+                if (strpos($message, 'idle超时') !== false) {
+                    $idleLogs[] = $message;
+                }
+            });
+
+        return $logger;
+    }
+
+    /**
+     * 防呆回归：ttl 配得比 idle_timeout 短（例：ttl 30、idle_timeout 60）。
+     * 以前空闲时要等满 60 秒才续期一次，名额 30 秒就过期，第一次空闲就丢；
+     * 现在单次等待不超过续期检查间隔（ttl/3 = 10 秒），醒来只续期，空闲满 idle_timeout 才算空闲超时
+     *
+     * @dataProvider checkIdleTimeoutSlices
+     * @param int $idleTimeout
+     * @param int $interval
+     * @param array $expectedWaits 每次 wait() 请求的超时时间（秒）
+     */
+    public function testRenewsSlotWhileIdleUntilIdleTimeout(int $idleTimeout, int $interval, array $expectedWaits)
+    {
+        $timeouts = [];
+        [$consumer, $semaphore] = $this->createConsumerHoldingSlot($interval, $timeouts);
+        $consumer->setIdleTimeout($idleTimeout);
+        $consumer->setIdleTimeoutExitCode(5);
+        // 每醒一次都要续期
+        $semaphore->expects($this->exactly(count($expectedWaits)))
+            ->method('heartbeat');
+
+        $this->assertSame(5, $consumer->consume(), '空闲满 idle_timeout 后按配置的退出码退出');
+
+        $this->assertWaitTimeouts($expectedWaits, $timeouts);
+    }
+
+    public function checkIdleTimeoutSlices() : array
+    {
+        return [
+            'ttl 30, idle_timeout 60' => [60, 10, [10, 10, 10, 10, 10, 10]],
+            'ttl 30, idle_timeout 25（不是 10 的整数倍）' => [25, 10, [10, 10, 5]],
+        ];
+    }
+
+    /**
+     * 分段等待时，中途醒来只是为了续期：每醒一次续一次期，「idle超时」日志只在空闲满 idle_timeout 时才打
+     * （idle_timeout = 0 表示不限时，永远不打），按 idle_timeout_exit_code 退出也只可能发生在那个时候
+     *
+     * @dataProvider checkWakeUpsBeforeIdleTimeout
+     * @param int $idleTimeout
+     * @param int $wakes 一共醒来几次（之后清空订阅，让 consume() 的循环结束）
+     * @param int $expectedIdleLogs
+     * @param int|null $exitCode
+     */
+    public function testWakeUpsOnlyRenewUntilIdleTimeout(int $idleTimeout, int $wakes, int $expectedIdleLogs, ?int $exitCode)
+    {
+        $idleLogs = [];
+        $timeouts = [];
+        [$consumer, $semaphore] = $this->createConsumerHoldingSlot(10, $timeouts, $wakes, $this->createIdleLogCounter($idleLogs));
+        $consumer->setIdleTimeout($idleTimeout);
+        $consumer->setIdleTimeoutExitCode($exitCode);
+        // 每醒一次都要续期
+        $semaphore->expects($this->exactly($wakes))
+            ->method('heartbeat');
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $consumer->consume(), '没配退出码，或没配空闲超时：都不退出');
+
+        $this->assertWaitTimeouts(array_fill(0, $wakes, 10), $timeouts);
+        $this->assertCount($expectedIdleLogs, $idleLogs);
+    }
+
+    public function checkWakeUpsBeforeIdleTimeout() : array
+    {
+        return [
+            // 续期检查间隔 10 秒；idle_timeout 60 → 第 6、12 次醒来时空闲满 60 秒，各打一条「idle超时」，没配退出码所以继续等
+            'idle_timeout 60，不配退出码，空闲 130 秒' => [60, 13, 2, null],
+            // 以前 idle_timeout = 0 时 wait() 一直阻塞，空闲期间永远不续期；配了退出码也不能因为空闲退出
+            'idle_timeout 0（不限时），空闲 120 秒' => [0, 12, 0, 5],
+        ];
+    }
+
+    /**
+     * idle_timeout 不超过续期检查间隔时（默认配置 idle 60、ttl 300 就是），等待方式不变：
+     * 等满 idle_timeout 超时，直接算一次空闲超时
+     */
+    public function testWaitIsNotCappedWhenIdleTimeoutIsShortEnough()
+    {
+        $timeouts = [];
+        [$consumer, $semaphore] = $this->createConsumerHoldingSlot(100, $timeouts);
+        $consumer->setIdleTimeout(60);
+        $consumer->setIdleTimeoutExitCode(5);
+        $semaphore->expects($this->once())
+            ->method('heartbeat');
+
+        $this->assertSame(5, $consumer->consume());
+
+        $this->assertWaitTimeouts([60], $timeouts);
+    }
+
+    /**
+     * 断言每次 wait() 请求的超时时间（秒）与期望一致
+     * 允许 0.05 秒误差：最后一段是按剩余空闲时间算的，带小数
+     */
+    private function assertWaitTimeouts(array $expected, array $timeouts): void
+    {
+        $this->assertCount(count($expected), $timeouts, 'wait() 的调用次数');
+        foreach ($expected as $i => $seconds) {
+            $this->assertEqualsWithDelta($seconds, $timeouts[$i], 0.05, '第 ' . ($i + 1) . ' 段等待的时长');
+        }
     }
 }

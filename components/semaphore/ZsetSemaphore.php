@@ -11,7 +11,7 @@ use yii\redis\Connection;
  *
  * 解决旧版默认实现（已删除的 HashSemaphore）「整 key TTL + heartbeat 续命」导致崩溃 token 永不回收的问题。
  * score=过期时间戳；acquire 时清理过期成员；heartbeat 仅刷新本进程且带节流，避免每条消息打 Redis。
- * 名额丢失（token 过期被回收）时输出红色告警，且告警按独立时钟节流（1 次/heartbeatInterval）。
+ * 名额丢失（token 过期被回收）时输出红色告警，且告警按独立时钟节流（每个续期检查间隔最多 1 次）。
  */
 class ZsetSemaphore extends Semaphore
 {
@@ -31,11 +31,6 @@ class ZsetSemaphore extends Semaphore
     private $lastLostWarningAt = 0;
 
     /**
-     * @var int 心跳最小间隔（秒），默认 ttl/3，保证过期前必刷新且压低 Redis QPS
-     */
-    private $heartbeatInterval;
-
-    /**
      * @param Connection $redis Redis 连接
      * @param string $key 信号量 key（由 yii2-rabbitmq 按 app_id+consumer 生成）
      * @param int $limit 全集群最大并发消费者数
@@ -47,8 +42,6 @@ class ZsetSemaphore extends Semaphore
     {
         parent::__construct($redis, $key, $limit, $logger, $ttl, $acquireSleep);
         $this->token = self::genToken();
-        // 节流窗口取 ttl/3，至少 1 秒，避免高频 wait 回调打满 Redis
-        $this->heartbeatInterval = max(1, (int)floor($ttl / 3));
     }
 
     /**
@@ -133,14 +126,14 @@ LUA;
      * 设计思路：Consumer 每条消息/每次 wait 都会调 heartbeat；此处按 ttl/3 节流，
      * 稳态约「并发数 / (ttl/3)」次 Redis 调用/秒，limit=32、ttl=1800 时约 0.05 QPS。
      * 返回 0（token 已失效）时同样推进节流窗口，避免高吞吐下每条消息打一次 Redis；
-     * 并输出「名额丢失」红色告警（独立时钟节流，1 次/heartbeatInterval）。
+     * 并输出「名额丢失」红色告警（独立时钟节流，每个续期检查间隔最多 1 次）。
      *
      * @return void
      */
     public function heartbeat(): void
     {
         $now = time();
-        // 未到刷新窗口则跳过，避免消息高峰打 Redis
+        // 未到刷新窗口（$heartbeatInterval）则跳过，避免消息高峰打 Redis
         if ($this->lastHeartbeatAt > 0 && ($now - $this->lastHeartbeatAt) < $this->heartbeatInterval) {
             return;
         }

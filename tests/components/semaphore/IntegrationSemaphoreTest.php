@@ -84,11 +84,7 @@ class IntegrationSemaphoreTest extends TestCase
             } catch (\Exception $e) {
                 // 忽略清理错误
             }
-            try {
-                self::$redis->close();
-            } catch (\Exception $e) {
-                // 忽略关闭错误
-            }
+            self::closeRedisQuietly(self::$redis);
         }
         parent::tearDownAfterClass();
     }

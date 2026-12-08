@@ -3,18 +3,19 @@
 ## 测试统计概览
 
 - **总测试文件数**: 16 个
-- **总测试用例数**: 291 个（`php vendor/bin/phpunit --no-coverage` 实测，PHP 7.4.33）
-- **总断言数**: 1249 个
+- **总测试用例数**: 296 个（`php vendor/bin/phpunit --no-coverage` 实测，宿主机 PHP 8.5.12 与 7.4.33 结果相同）
+- **总断言数**: 1302 个
 - **跳过用例**: 11 个（均为 RabbitMQ 不可用时 IntegrationRabbitMQTest 自动跳过；Redis 相关集成/性能用例均实际执行）
 - **测试执行时间**: ~23.4 秒（全量含真实 Redis 用例；性能测试文件单独约 5 秒）
-- **PHP 8.5 / 7.4**: 同一套用例（不含性能基准 6 个）另在 PHP 8.5.12 与 PHP 7.4.33 下连接真实 Redis / RabbitMQ 实测，均为 `OK (285 tests, 1314 assertions)`
+- **PHP 8.5 / 7.4**: 同一套用例（不含性能基准 6 个）另在 PHP 8.5.12 与 PHP 7.4.33 下连接真实 Redis / RabbitMQ 实测，均为 `OK (290 tests, 1367 assertions)`
 - **注**: HashSemaphore 及其 24 个专属用例已随类删除移除，相关引用用例已改用 ZsetSemaphore/IncrSemaphore
+- **注**: 宿主机的测试 Redis 是集群模式，yii2-redis 2.1.0 会为 MOVED 重定向多开连接，PHP 8 下它的 `close()` 会对已关闭的连接续写而抛 `TypeError`；所以测试类收尾统一用 `TestCase::closeRedisQuietly()` 关闭（捕获 `Throwable`），否则 `tearDownAfterClass` 会失败
 
 ## 测试文件分类
 
 ### 1. Semaphore 核心组件测试（7个文件）
 
-#### 1.1 SemaphoreTest.php（16个测试用例）
+#### 1.1 SemaphoreTest.php（17个测试用例）
 **覆盖功能**:
 - ✅ `evalLua()` - Lua 脚本执行
 - ✅ `evalLua()` - 带参数执行
@@ -32,6 +33,7 @@
 - ✅ `acquire_wait()` - 无等待间隔
 - ✅ `acquire_wait()` - 有等待间隔
 - ✅ `acquire_wait()` - 等待被信号打断时返回 false（定时器落在等待的最后一秒，覆盖旧代码靠 sleep() 返回值漏判信号的回归）
+- ✅ `getHeartbeatInterval()` - 返回基类构造函数里算好的 `$heartbeatInterval`（ttl/3，至少 1 秒），Consumer 按它决定单次 wait() 最长等多久
 
 **覆盖度**: ⭐⭐⭐⭐⭐ (100%)
 - 所有公共和受保护方法都有测试
@@ -80,9 +82,8 @@
 - ✅ `release()` - lastHeartbeatAt 归零
 - ✅ `heartbeat()` - 成功续期并推进节流时钟
 - ✅ `heartbeat()` - 名额丢失（返回 0）仍推进节流时钟（优化A回归）
-- ✅ `heartbeat()` - 节流窗口内跳过（0 次 Redis 调用）
-- ✅ `heartbeat()` - 窗口过后恰好续期 1 次
-- ✅ `heartbeat()` - 节流间隔推导（ttl=600→200 秒；ttl=2→1 秒下限）
+- ✅ `heartbeat()` - 节流窗口内跳过（差 2 秒不满一个 `$heartbeatInterval`，0 次 Redis 调用）
+- ✅ `heartbeat()` - 窗口到了恰好续期 1 次（刚好满一个 `$heartbeatInterval`）
 - ✅ `heartbeat()` - 名额丢失红色告警恰 1 次、含 key、FG_RED（优化B）
 - ✅ `heartbeat()` - 告警独立节流（反射分别操纵 lastHeartbeatAt / lastLostWarningAt 两个时钟验证互不依赖）
 - ✅ `heartbeat()` - 成功时不告警
@@ -159,7 +160,7 @@
 
 ### 2. Consumer 集成测试
 
-#### 2.1 ConsumerTest.php（包含 11 个 semaphore 相关测试）
+#### 2.1 ConsumerTest.php（包含 15 个 semaphore 相关测试）
 **覆盖功能**:
 - ✅ `testConsumeWithoutSemaphore()` - 无 semaphore 时正常消费
 - ✅ `testConsumeWithSemaphoreAcquire()` - 有 semaphore 时获取
@@ -176,6 +177,9 @@
 - ✅ `testSendResultMapsCallbackResultToBrokerMethod()` - 回调返回值到 broker 方法的映射：`MSG_ACK`/`true`/`null` → `basic_ack`，`MSG_REJECT` → `basic_reject(requeue=false)`，`MSG_REQUEUE`/`false` → `basic_reject(requeue=true)`
 - ✅ `testFailedMessageIsLeftUnacknowledged()` - 回调抛异常时消息既不 ack 也不 reject（保持未确认，等 broker 重新投递）
 - ✅ `testConsumeStopsAfterMessageLimit()` - `-m` 消息数量上限：消费够数量后取消订阅并正常退出
+- ✅ `testRenewsSlotWhileIdleUntilIdleTimeout()` - **防呆回归**：ttl 短于 idle_timeout（如 30 与 60）时单次 wait() 不超过 ttl/3、每段醒来续期，空闲满 idle_timeout 才按配置的退出码退出；最后一段正好等到 idle_timeout
+- ✅ `testWakeUpsOnlyRenewUntilIdleTimeout()` - 中途醒来只续期：每段都只等 ttl/3、「idle超时」日志只在空闲满 idle_timeout 时打；`idle_timeout = 0`（不限时，以前会一直阻塞、永不续期）同样分段续期，且即使配了退出码也不因空闲退出
+- ✅ `testWaitIsNotCappedWhenIdleTimeoutIsShortEnough()` - idle_timeout 不超过续期检查间隔时（默认配置）等待方式不变
 
 **覆盖度**: ⭐⭐⭐⭐⭐ (100%)
 - 所有 semaphore 生命周期场景都有覆盖

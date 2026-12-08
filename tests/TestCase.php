@@ -5,6 +5,7 @@ namespace mikemadisonweb\rabbitmq\tests;
 use mikemadisonweb\rabbitmq\DependencyInjection;
 use Yii;
 use yii\helpers\ArrayHelper;
+use yii\redis\Connection;
 
 abstract class TestCase extends \PHPUnit\Framework\TestCase
 {
@@ -165,5 +166,22 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
             'system_memory' => false,
         ];
         return $logger;
+    }
+
+    /**
+     * 测试类结束时关闭 Redis 连接，关闭过程中的错误一律忽略
+     * 要捕到 Throwable：连的是 Redis 集群时 yii2-redis 会为 MOVED 重定向多开连接，
+     * PHP 8 下 close() 对其中已关闭的连接续写 QUIT 抛的是 TypeError，不是 Exception
+     */
+    protected static function closeRedisQuietly(?Connection $redis): void
+    {
+        if ($redis === null || !$redis->getIsActive()) {
+            return;
+        }
+        try {
+            $redis->close();
+        } catch (\Throwable $e) {
+            // 忽略关闭错误
+        }
     }
 }
