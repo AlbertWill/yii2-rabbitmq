@@ -463,6 +463,39 @@ class Consumer extends BaseRabbitMQ
      */
     protected function onReceive(AMQPMessage $msg, string $queueName, callable $callback): bool
     {
+        $heartbeat = ConsumerHeartbeat::start($this->conn);
+        try {
+            $this->processDelivery($msg, $queueName, $callback, $heartbeat);
+        } finally {
+            if ($heartbeat !== null) {
+                $heartbeat->stop();
+            }
+        }
+
+        if ($heartbeat !== null) {
+            // AFTER_CONSUME 等事件耗时较长时，ACK 之后也可能发生心跳断连，此处抛出以触发外层重连
+            $heartbeat->throwIfFailed();
+        }
+
+        return true;
+    }
+
+    /**
+     * 处理单条消息的完整投递流程（事件触发、反序列化、业务回调、ACK/REJECT、日志）
+     *
+     * @param AMQPMessage $msg
+     * @param string $queueName
+     * @param callable $callback
+     * @param ConsumerHeartbeat|null $heartbeat
+     *
+     * @throws Throwable
+     */
+    private function processDelivery(
+        AMQPMessage $msg,
+        string $queueName,
+        callable $callback,
+        ?ConsumerHeartbeat $heartbeat
+    ): void {
         $timeStart = microtime(true);
         \Yii::$app->rabbitmq->trigger(
             RabbitMQConsumerEvent::BEFORE_CONSUME,
@@ -484,6 +517,11 @@ class Consumer extends BaseRabbitMQ
             }
             // process message and return the result code back to broker
             $processFlag = $callback($msg);
+            if ($heartbeat !== null)
+            {
+                // 回调期间心跳已失败时不再向坏连接发 ACK，直接抛出走连接恢复流程
+                $heartbeat->throwIfFailed();
+            }
             $this->sendResult($msg, $processFlag);
             \Yii::$app->rabbitmq->trigger(
                 RabbitMQConsumerEvent::AFTER_CONSUME,
@@ -510,14 +548,13 @@ class Consumer extends BaseRabbitMQ
         catch (Throwable $e)
         {
             $this->logger->logError($e, $msg);
-            if (!$this->proceedOnException)
+            // 心跳传输异常不受 proceedOnException 抑制，必须向外抛出以便 waitForMessage() 触发重连
+            if (!$this->proceedOnException || ($heartbeat !== null && $e === $heartbeat->getFailure()))
             {
                 throw $e;
             }
         }
         $this->consumed++;
-
-        return true;
     }
 
     /**

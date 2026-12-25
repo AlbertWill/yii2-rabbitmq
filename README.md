@@ -314,6 +314,45 @@ When a connection failure is detected, the extension will automatically:
 
 For Consumers, the reconnection process preserves the semaphore (if configured) to maintain proper concurrency control.
 
+#### Long-running Consumers & Heartbeat
+
+When a consumer connection configures a positive `heartbeat` (e.g. `15`–`60` seconds; note that `php-amqplib` 3.x negotiates `min(client, server)` with the broker's default `60` seconds), long-running PHP callbacks would normally block the event loop and trigger a broker heartbeat disconnect after `2 * heartbeat`.
+
+```php
+'connections' => [
+    [
+        'name' => 'batch',
+        'host' => '127.0.0.1',
+        'vhost' => '/',
+        'heartbeat' => 30,          // Negotiated with broker (<= broker heartbeat, default 60s)
+        'read_write_timeout' => 65, // Recommended >= 2 * heartbeat
+    ],
+],
+'consumers' => [
+    [
+        'name' => 'report-worker',
+        'connection' => 'batch',
+        'callbacks' => [
+            'reports' => \app\components\ReportConsumer::class,
+        ],
+        'qos' => ['prefetch_count' => 1],
+    ],
+],
+```
+
+With a positive negotiated `heartbeat`, `ConsumerHeartbeat` automatically keeps the AMQP connection alive during each message delivery (`before_consume` through `after_consume`):
+
+- In CLI PHP with `pcntl` enabled (and without `--withoutSignals=1`), it schedules a `SIGALRM` timer every `floor(heartbeat / 2) + 1` seconds (`1` second when `heartbeat <= 2`) using `pcntl_async_signals` to invoke `$connection->checkHeartBeat()`, avoiding even-heartbeat skip jitter against `php-amqplib`'s `> heartbeat / 2` threshold.
+- If the application has already registered a `SIGALRM` handler, blocked `SIGALRM`, or armed `pcntl_alarm()`, `ConsumerHeartbeat` leaves it untouched and disables itself for that delivery.
+- While `pcntl_async_signals` is temporarily enabled, `SIGTERM` / `SIGINT` / `SIGHUP` are masked so shutdown/restart handlers never re-enter mid-callback, and all signal state is restored in `finally`.
+- Transport failures caught during heartbeat ticks do not abort the running callback; they are rethrown before `basic_ack` (or after `after_consume`) so `Consumer` enters its normal reconnection path (not suppressed by `proceed_on_exception`).
+
+**Limitations & related timeouts:**
+- **Blocking C/IO calls**: `pcntl_async_signals` fires between PHP opcodes. If a single native blocking call (e.g. one slow SQL query or synchronous cURL) blocks longer than `2 * heartbeat`, either attach a cURL `progress` callback so PHP regains control every ~1s, or split work into bounded steps and call `Yii::$app->rabbitmq->checkHeartbeat('batch')` (or `ConsumerHeartbeat::checkForMessage($msg)` inside a consumer callback) between steps. For standalone CLI scripts outside `Consumer`, you can wrap long work with `ConsumerHeartbeat::keepAlive($conn, function () { ... })`.
+- **`sleep()` / `usleep()` interruption**: Because `SIGALRM` fires every `floor(heartbeat / 2) + 1` seconds, calling `sleep()` or `usleep()` inside a consumer callback may return early on each heartbeat tick; loop against a wall-clock deadline (`microtime(true)`) if exact sleep duration matters.
+- **Broker `consumer_timeout`**: Heartbeats keep the TCP/AMQP connection alive, but RabbitMQ 3.12+ also enforces a per-delivery acknowledgement deadline (default 30 minutes). For jobs exceeding that, raise `consumer_timeout` in `rabbitmq.conf` or set the `consumer-timeout` queue policy.
+- **Semaphore TTL**: `ConsumerHeartbeat` only refreshes the AMQP connection (never touches Redis inside a signal handler), so the Redis semaphore `ttl >= 1.5× max single-message time` constraint still applies independently.
+
 #### Semaphore Support (Kubernetes Auto-scaling)
 This extension supports semaphore-based concurrency control, which is useful in Kubernetes auto-scaling scenarios to limit the number of concurrent consumer instances.
 

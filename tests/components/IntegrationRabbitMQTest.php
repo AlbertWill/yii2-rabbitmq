@@ -255,7 +255,7 @@ class IntegrationRabbitMQTest extends TestCase
      * 创建真实的 RabbitMQ 连接
      * 优先从配置文件读取，如果没有配置文件则从环境变量读取
      */
-    private static function createRealRabbitMQConnection(): AMQPLazyConnection
+    private static function createRealRabbitMQConnection(int $heartbeat = 0, float $readWriteTimeout = 3.0): AMQPLazyConnection
     {
         $testConfig = self::getTestConfig();
         
@@ -277,10 +277,10 @@ class IntegrationRabbitMQTest extends TestCase
             null, // $login_response
             'en_US', // $locale
             3.0, // $connection_timeout
-            3.0, // $read_write_timeout
+            $readWriteTimeout, // $read_write_timeout
             null, // $context
             false, // $keepalive
-            0 // $heartbeat
+            $heartbeat // $heartbeat
         );
     }
 
@@ -1215,6 +1215,82 @@ class IntegrationRabbitMQTest extends TestCase
         }
         
         $channel->close();
+    }
+
+    /**
+     * 测试长耗时回调期间的真实 AMQP 心跳保活
+     *
+     * 使用 heartbeat = 2s（服务端超时门槛为 2 * heartbeat = 4s），
+     * 回调持续 5.2s，验证 ConsumerHeartbeat 能在回调期间定时发送心跳，
+     * 防止 RabbitMQ 主动断开连接，并在回调结束后正常完成 ACK。
+     */
+    public function testLongRunningCallbackKeepsConnectionAliveWithHeartbeat(): void
+    {
+        if (
+            !function_exists('pcntl_alarm')
+            || !function_exists('pcntl_async_signals')
+            || !function_exists('pcntl_signal')
+            || !function_exists('pcntl_signal_get_handler')
+            || !function_exists('pcntl_sigprocmask')
+            || (defined('AMQP_WITHOUT_SIGNALS') && AMQP_WITHOUT_SIGNALS)
+        ) {
+            $this->markTestSkipped('pcntl signal support is required for heartbeat integration test.');
+        }
+
+        $queueName = 'test:integration:heartbeat:' . uniqid();
+        self::$createdQueues[] = $queueName;
+
+        // 建立带 heartbeat=2s 的真实连接
+        $consumerConn = self::createRealRabbitMQConnection(2, 6.0);
+        try {
+            $setupChannel = $consumerConn->channel();
+            $this->assertSame(2, (int)$consumerConn->getHeartbeat(), '连接应协商出 2s 心跳');
+
+            $setupChannel->queue_declare($queueName, false, false, false, false);
+            $setupChannel->basic_publish(new AMQPMessage('long-task-payload'), '', $queueName);
+            $setupChannel->close();
+
+            $routing = new RoutingComponent($consumerConn);
+            $logger = $this->createSilentLogger();
+            $consumer = new Consumer($consumerConn, $routing, $logger, false);
+            $consumer->setName('heartbeat-integration-consumer');
+            $consumer->setIdleTimeout(5);
+            $consumer->setProceedOnException(false);
+            $consumer->setMaxReconnectAttempts(1);
+            $consumer->setReconnectDelay(1);
+            $consumer->setQos(['prefetch_size' => 0, 'prefetch_count' => 1, 'global' => false]);
+
+            $receivedBody = null;
+            $consumer->setQueues([
+                $queueName => static function (AMQPMessage $msg) use (&$receivedBody) {
+                    $receivedBody = $msg->getBody();
+                    // 耗时 5.2s > 2 * heartbeat(4s)，若没有心跳保活会被 RabbitMQ 断开
+                    $deadline = microtime(true) + 5.2;
+                    while (microtime(true) < $deadline) {
+                        usleep(50000);
+                    }
+                    return ConsumerInterface::MSG_ACK;
+                },
+            ]);
+
+            $exitCode = $consumer->consume(1);
+
+            $this->assertSame(0, $exitCode, '长耗时回调应顺利完成并正常退出');
+            $this->assertSame('long-task-payload', $receivedBody);
+            $this->assertSame(1, $consumer->getConsumed());
+            $this->assertTrue($consumerConn->isConnected(), '回调结束后 AMQP 连接仍应保持活跃');
+
+            // 确认消息已被正确 ACK，队列剩余 0 条
+            $checkChannel = $consumerConn->channel();
+            [, $messageCount] = $checkChannel->queue_declare($queueName, true);
+            $this->assertSame(0, $messageCount, '消息应已被成功 ACK');
+            $checkChannel->queue_delete($queueName, false, false, true);
+            $checkChannel->close();
+        } finally {
+            if ($consumerConn->isConnected()) {
+                $consumerConn->close();
+            }
+        }
     }
 }
 

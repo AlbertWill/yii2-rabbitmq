@@ -3,6 +3,7 @@
 namespace mikemadisonweb\rabbitmq;
 
 use mikemadisonweb\rabbitmq\components\Consumer;
+use mikemadisonweb\rabbitmq\components\ConsumerHeartbeat;
 use mikemadisonweb\rabbitmq\components\NamedConnection;
 use mikemadisonweb\rabbitmq\components\Producer;
 use mikemadisonweb\rabbitmq\components\Routing;
@@ -184,6 +185,19 @@ class Configuration extends Component
         }
 
         return Yii::$container->get(sprintf(self::CONNECTION_SERVICE_NAME, $connectionName));
+    }
+
+    /**
+     * 检查并按需发送指定连接的 AMQP 心跳帧（供业务层在长任务步骤间一行调用）
+     *
+     * 仅在连接已建立且未处于写入状态时调用 checkHeartBeat()，不会触发懒连接意外建连。
+     *
+     * @param string $connectionName 连接名，留空表示默认连接
+     * @throws \Throwable
+     */
+    public function checkHeartbeat(string $connectionName = ''): void
+    {
+        ConsumerHeartbeat::check($this->getConnection($connectionName));
     }
 
     /**
