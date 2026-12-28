@@ -1111,6 +1111,171 @@ class ConsumerTest extends TestCase
             $this->assertTrue($result['needContinue'], 'Should continue loop after handling ' . get_class($exception) . ' (will call wait again in next iteration)');
         }
     }
+
+    /**
+     * 回归测试：当连接在进入 renew() 前已被标记为断连（isConnected() === false）时，
+     * 必须清空旧通道引用并执行 reconnect()，再通过新通道完成 setup()（basic_qos / basic_consume），
+     * 不能因早退跳过重连或继续复用旧通道对象。
+     *
+     * @dataProvider checkDisconnectedReconnectExceptions
+     * @param \Throwable $exception
+     */
+    public function testReconnectWhenConnectionAlreadyMarkedDisconnected(\Throwable $exception)
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'reconnect', 'isConnected', 'close'])
+            ->getMock();
+
+        $oldChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['wait', 'close', 'getChannelId', 'basic_consume', 'basic_qos'])
+            ->getMock();
+
+        $newChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['wait', 'close', 'getChannelId', 'basic_consume', 'basic_qos'])
+            ->getMock();
+
+        // 模拟 AbstractConnection 侧已将连接标记为断开
+        $connection->method('isConnected')
+            ->willReturn(false);
+        $connection->expects($this->once())
+            ->method('reconnect')
+            ->willReturnSelf();
+        $connection->expects($this->exactly(2))
+            ->method('channel')
+            ->willReturnOnConsecutiveCalls($oldChannel, $newChannel);
+        $connection->method('close')
+            ->willReturn(null);
+
+        // 旧通道保持非空 channelId，用于验证 renew() 确实清空了 $this->ch 而非依赖 getChannelId() === null
+        $oldChannel->method('getChannelId')
+            ->willReturn(1);
+        $oldChannel->expects($this->once())
+            ->method('wait')
+            ->willThrowException($exception);
+        $oldChannel->expects($this->never())
+            ->method('basic_qos');
+        $oldChannel->expects($this->never())
+            ->method('basic_consume');
+
+        $newChannel->method('getChannelId')
+            ->willReturn(2);
+        $newChannel->expects($this->once())
+            ->method('basic_qos')
+            ->with(0, 1, false);
+        $newChannel->expects($this->once())
+            ->method('basic_consume');
+
+        $routing = $this->createMock(Routing::class);
+        $routing->expects($this->once())
+            ->method('declareAll');
+
+        $logger = $this->createMock(Logger::class);
+        $logger->expects($this->atLeastOnce())
+            ->method('logDebug');
+
+        $consumer = new Consumer($connection, $routing, $logger, true, null);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setQos(['prefetch_size' => 0, 'prefetch_count' => 1, 'global' => false]);
+        $consumer->setMaxReconnectAttempts(3);
+        $consumer->setReconnectDelay(0);
+
+        $result = $this->invokeMethod($consumer, 'waitForMessage', []);
+
+        $this->assertSame(['needContinue' => true, 'exitCode' => null], $result);
+        $this->assertSame($newChannel, $consumer->getChannel(), '重连后应当使用新通道，不再复用旧通道对象');
+    }
+
+    public function checkDisconnectedReconnectExceptions(): array
+    {
+        return [
+            'heartbeat missed' => [new \PhpAmqpLib\Exception\AMQPHeartbeatMissedException('Missed server heartbeat')],
+            'connection closed' => [new \PhpAmqpLib\Exception\AMQPConnectionClosedException('Connection closed')],
+        ];
+    }
+
+    /**
+     * 回归测试：第 1 次 reconnect() 失败后 AbstractConnection::connect() 会将 isConnected 置为 false，
+     * 第 2 次重试进入 renew() 时不能因 isConnected() === false 早退，必须再次执行 reconnect() 并最终恢复。
+     */
+    public function testReconnectRetrySucceedsAfterFirstFailureSetsDisconnected()
+    {
+        $connected = true;
+        $reconnectCalls = 0;
+
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'reconnect', 'isConnected', 'close'])
+            ->getMock();
+
+        $oldChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['wait', 'close', 'getChannelId', 'basic_consume', 'basic_qos'])
+            ->getMock();
+
+        $newChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['wait', 'close', 'getChannelId', 'basic_consume', 'basic_qos'])
+            ->getMock();
+
+        $connection->method('isConnected')
+            ->willReturnCallback(function () use (&$connected) {
+                return $connected;
+            });
+
+        $connection->expects($this->exactly(2))
+            ->method('reconnect')
+            ->willReturnCallback(function () use (&$connected, &$reconnectCalls, $connection) {
+                $reconnectCalls++;
+                if ($reconnectCalls === 1) {
+                    // 模拟 AbstractConnection::connect() 失败时 catch 块将 isConnected 置为 false
+                    $connected = false;
+                    throw new \PhpAmqpLib\Exception\AMQPIOException('Temporary reconnect failure');
+                }
+                $connected = true;
+                return $connection;
+            });
+
+        $connection->expects($this->exactly(2))
+            ->method('channel')
+            ->willReturnOnConsecutiveCalls($oldChannel, $newChannel);
+        $connection->method('close')
+            ->willReturn(null);
+
+        $oldChannel->method('getChannelId')
+            ->willReturn(1);
+        $oldChannel->expects($this->once())
+            ->method('wait')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPConnectionClosedException('Connection closed'));
+        $oldChannel->expects($this->never())
+            ->method('basic_consume');
+
+        $newChannel->method('getChannelId')
+            ->willReturn(2);
+        $newChannel->expects($this->once())
+            ->method('basic_consume');
+
+        $routing = $this->createMock(Routing::class);
+        $routing->expects($this->once())
+            ->method('declareAll');
+
+        $logger = $this->createMock(Logger::class);
+        $logger->expects($this->atLeastOnce())
+            ->method('logDebug');
+
+        $consumer = new Consumer($connection, $routing, $logger, true, null);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setMaxReconnectAttempts(3);
+        $consumer->setReconnectDelay(0);
+
+        $result = $this->invokeMethod($consumer, 'waitForMessage', []);
+
+        $this->assertTrue($connected, '第 2 次重试成功后连接状态应恢复为已连接');
+        $this->assertSame(['needContinue' => true, 'exitCode' => null], $result);
+        $this->assertSame($newChannel, $consumer->getChannel());
+    }
     /**
      * 创建一个 channel() 总是返回给定通道的连接 mock
      */

@@ -63,9 +63,7 @@ abstract class BaseRabbitMQ
 
     public function renew()
     {
-        if (!$this->conn->isConnected()) {
-            return;
-        }
+        $this->ch = null;
         $this->conn->reconnect();
     }
 
