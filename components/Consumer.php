@@ -69,6 +69,12 @@ class Consumer extends BaseRabbitMQ
     /** @var bool 是否已获取信号量 */
     private $semaphoreAcquired = false;
 
+    /** @var int|null 获取信号量时的进程 PID，防止 pcntl_fork() 子进程退出时误释放父进程名额 */
+    private $semaphoreOwnerPid = null;
+
+    /** @var ConsumerHeartbeat|null 当前消息处理期间活跃的 AMQP 心跳保活器 */
+    private $activeHeartbeat = null;
+
     /** @var string 信号量名额丢失后的处理策略（Semaphore::ON_LOST_EXIT / Semaphore::ON_LOST_CONTINUE） */
     protected $semaphoreOnLost = Semaphore::ON_LOST_EXIT;
 
@@ -89,6 +95,21 @@ class Consumer extends BaseRabbitMQ
     {
         parent::__construct($conn, $routing, $logger, $autoDeclare);
         $this->semaphore = $semaphore;
+    }
+
+    /**
+     * 析构兜底清理
+     *
+     * 业务回调内直接调用 exit()/die()（含 Yii::$app->end()）时，PHP 会跳过 consume()/onReceive() 的 finally 块，
+     * 也不会触发 SIGTERM 信号处理器，但仍会执行对象析构。
+     * 此处先解除可能残留的 AMQP 心跳 SIGALRM 定时器（避免异步信号干扰 Redis I/O），
+     * 再兜底释放仍持有的信号量，最后调用父类析构关闭 AMQP 通道与连接。
+     */
+    public function __destruct()
+    {
+        $this->disarmActiveHeartbeat();
+        $this->releaseSemaphore();
+        parent::__destruct();
     }
 
     /**
@@ -307,9 +328,11 @@ class Consumer extends BaseRabbitMQ
      *
      * 信号量生命周期说明：
      * - 信号量在消费者启动时获取（先于 setup()），在整个消费生命周期内保持
-     * - 只在消费者进程真正停止前释放：stopDaemon()（信号触发）、循环退出（finally 块）
+     * - 只在消费者进程真正停止前释放：stopDaemon()（信号触发）、循环退出（finally 块）、
+     *   以及 __destruct() 兜底释放（覆盖业务回调内直接调用 exit()/die()/Yii::$app->end() 绕过 finally 的场景；
+     *   若发生 kill -9 / OOM 等硬杀导致析构未执行，仍依赖 ZsetSemaphore 的 ttl 自动回收）
      * - setup() 也在 finally 的保护范围内：连接 MQ、声明拓扑、订阅任一步失败，都先释放信号量再把异常抛出
-     * - 通过 semaphoreAcquired 标志避免重复释放
+     * - 通过 semaphoreAcquired 标志避免重复释放（释放前即置位），并通过获取时的 PID 防止 fork 子进程误释放父进程名额
      * - 在 wait() 正常返回或超时后调用 heartbeat() 刷新信号量 TTL，防止长时间无消息时信号量过期
      * - restartDaemon() 重启消费时保持信号量（不释放也不重新获取）
      *
@@ -510,9 +533,11 @@ class Consumer extends BaseRabbitMQ
     protected function onReceive(AMQPMessage $msg, string $queueName, callable $callback): bool
     {
         $heartbeat = ConsumerHeartbeat::start($this->conn);
+        $this->activeHeartbeat = $heartbeat;
         try {
             $this->processDelivery($msg, $queueName, $callback, $heartbeat);
         } finally {
+            $this->activeHeartbeat = null;
             if ($heartbeat !== null) {
                 $heartbeat->stop();
             }
@@ -896,10 +921,13 @@ class Consumer extends BaseRabbitMQ
         // 尝试获取信号量
         if ($this->semaphore->acquire_wait()) {
             $this->semaphoreAcquired = true;
+            $pid = function_exists('getmypid') ? getmypid() : false;
+            $this->semaphoreOwnerPid = is_int($pid) ? $pid : null;
             return true;
         }
 
         $this->semaphoreAcquired = false;
+        $this->semaphoreOwnerPid = null;
 
         // 处理挂起的信号，确保信号处理器能够执行
         $this->dispatchSignals();
@@ -910,7 +938,7 @@ class Consumer extends BaseRabbitMQ
 
     /**
      * 释放信号量
-     * 在消费者进程停止前调用，通过检查 semaphoreAcquired 避免重复释放
+     * 在消费者进程停止前调用（finally / stopDaemon / __destruct），通过先置位 semaphoreAcquired 保证幂等
      */
     private function releaseSemaphore(): void
     {
@@ -918,18 +946,61 @@ class Consumer extends BaseRabbitMQ
             return;
         }
 
+        if ($this->semaphoreOwnerPid !== null && function_exists('getmypid')) {
+            $currentPid = getmypid();
+            if (is_int($currentPid) && $currentPid !== $this->semaphoreOwnerPid) {
+                // pcntl_fork() 子进程退出时不得释放父进程持有的信号量名额
+                $this->semaphoreAcquired = false;
+                $this->semaphoreOwnerPid = null;
+                return;
+            }
+        }
+
+        // 先复位状态再调用 release()，避免极端异步信号重入导致二次释放（如 IncrSemaphore 多减一次）
+        $this->semaphoreAcquired = false;
+        $this->semaphoreOwnerPid = null;
+
         try {
             $this->semaphore->release();
-
-            $this->logger->logDebug("[Semaphore] 信号量已释放!");
-
-        } catch (\Exception $e) {
-            // 释放失败不影响主流程，继续执行
-
-            $this->logger->logDebug("[Semaphore] 信号量释放失败!");
-
+            $this->safeLogDebug("[Semaphore] 信号量已释放!");
+        } catch (\Throwable $e) {
+            // 释放失败（含析构期对象顺序不确定触发的 \Error）不影响主流程及后续 parent::__destruct()
+            $this->safeLogDebug("[Semaphore] 信号量释放失败!");
         }
-        $this->semaphoreAcquired = false;
+    }
+
+    /**
+     * 析构期安全解除当前活跃的 AMQP 心跳定时器
+     */
+    private function disarmActiveHeartbeat(): void
+    {
+        if ($this->activeHeartbeat === null) {
+            return;
+        }
+
+        $heartbeat = $this->activeHeartbeat;
+        $this->activeHeartbeat = null;
+        try {
+            $heartbeat->disarm();
+        } catch (\Throwable $e) {
+            // 析构期忽略清理异常，确保后续释放信号量与关闭连接继续执行
+        }
+    }
+
+    /**
+     * 安全输出调试日志，析构期 Logger/STDOUT 不可用时不向外抛异常
+     */
+    private function safeLogDebug(string $message): void
+    {
+        if ($this->logger === null) {
+            return;
+        }
+
+        try {
+            $this->logger->logDebug($message);
+        } catch (\Throwable $e) {
+            // 忽略析构期日志输出异常
+        }
     }
 
     /**
@@ -953,6 +1024,7 @@ class Consumer extends BaseRabbitMQ
         if ($this->semaphore->isSlotLost() && $this->semaphoreOnLost === Semaphore::ON_LOST_EXIT) {
             // 名额已丢失：不再持有有效名额，立即停止消费并置 forceStop，由进程管理器重启后重新抢占
             $this->semaphoreAcquired = false;
+            $this->semaphoreOwnerPid = null;
             $this->forceStop = true;
             $this->safeStopConsuming();
             $this->logger->logDebug('[Semaphore] 检测到名额已丢失，已按 on_lost=exit 策略停止消费');

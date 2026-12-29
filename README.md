@@ -449,13 +449,13 @@ Example:
 **Lifecycle:**
 - **Acquire**: Consumer attempts to acquire a semaphore slot when it starts
 - **Heartbeat**: Consumer periodically sends heartbeats to refresh the TTL (prevents expiration due to long-running processes)
-- **Release**: Consumer releases the semaphore slot when it stops (normal exit or error)
+- **Release**: Consumer releases the semaphore slot when it stops (normal exit, uncaught exception via `finally`, signal handler `stopDaemon()`, or `Consumer::__destruct()` fallback when user code calls `exit()` / `die()` / `Yii::$app->end()` directly inside a callback). Hard kills that bypass PHP destructors (`kill -9`, OOM, segfault) still rely on `ZsetSemaphore`'s `ttl` auto-reclaim.
 
 **Important Notes:**
 - When `limit <= 0`, semaphore control is disabled
-- The semaphore is automatically acquired when the consumer starts and released when it stops
+- The semaphore is automatically acquired when the consumer starts and released when it stops (including `exit()` inside callbacks via `__destruct()`, which also disarms any active `ConsumerHeartbeat` `SIGALRM` timer first and guards against `pcntl_fork()` child processes releasing the parent's slot)
 - During reconnection, the semaphore state is preserved to maintain proper concurrency control
-- If a consumer crashes without releasing the semaphore, its slot is reclaimed after `ttl` seconds under the default `ZsetSemaphore` (expired tokens are recycled on the next `acquire`)
+- If a consumer is hard-killed (`kill -9`, OOM, segfault) without running PHP destructors, its slot is reclaimed after `ttl` seconds under the default `ZsetSemaphore` (expired tokens are recycled on the next `acquire`)
 - `acquire_sleep` must be at least 1 second. The system will continuously retry acquiring the semaphore until successful or interrupted by a signal
 
 **Recommended Configuration Strategy for `acquire_sleep`:**

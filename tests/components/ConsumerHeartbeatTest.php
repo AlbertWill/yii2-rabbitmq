@@ -7,6 +7,7 @@ use mikemadisonweb\rabbitmq\components\ConsumerHeartbeat;
 use mikemadisonweb\rabbitmq\components\ConsumerInterface;
 use mikemadisonweb\rabbitmq\components\Logger;
 use mikemadisonweb\rabbitmq\components\Routing;
+use mikemadisonweb\rabbitmq\components\semaphore\Semaphore;
 use mikemadisonweb\rabbitmq\Configuration;
 use mikemadisonweb\rabbitmq\events\RabbitMQConsumerEvent;
 use mikemadisonweb\rabbitmq\tests\TestCase;
@@ -576,6 +577,95 @@ class ConsumerHeartbeatTest extends TestCase
             $this->busyWait(1.3);
             return 'done';
         });
+    }
+
+    /**
+     * disarm() 应解除 SIGALRM 闹钟与回调并恢复 async 状态，
+     * 但不得重发/触发回调期间被延迟的 SIGTERM，且后续 tick()/stop() 均为 no-op
+     */
+    public function testDisarmStopsSigalrmWithoutRequeuingDeferredSignals(): void
+    {
+        $termCalls = 0;
+        pcntl_signal(SIGTERM, static function () use (&$termCalls): void {
+            $termCalls++;
+        });
+
+        $conn = $this->createConnectionMock(2, true, false);
+        $conn->expects($this->never())->method('checkHeartBeat');
+
+        $heartbeat = ConsumerHeartbeat::start($conn);
+        $this->assertNotNull($heartbeat);
+        $this->assertTrue(pcntl_async_signals());
+        $this->assertSame([$heartbeat, 'tick'], pcntl_signal_get_handler(SIGALRM));
+
+        // 模拟回调期间拦截到排队中的 SIGTERM
+        $heartbeat->deferSignal(SIGTERM);
+
+        $heartbeat->disarm();
+
+        $this->assertSame(0, pcntl_alarm(0), 'disarm() 应清除 SIGALRM 定时器');
+        $this->assertSame(SIG_DFL, pcntl_signal_get_handler(SIGALRM), 'disarm() 应还原 SIGALRM 处理器');
+        $this->assertFalse(pcntl_async_signals(), 'disarm() 应恢复原有的 async 开关');
+
+        // 后续误触 tick() 与 stop() 均应幂等早退
+        $heartbeat->tick();
+        $heartbeat->stop();
+        pcntl_signal_dispatch();
+
+        $this->assertSame(0, $termCalls, 'disarm() 不得在析构退出阶段重发延迟的 SIGTERM');
+    }
+
+    /**
+     * ConsumerHeartbeat 自身析构时应自动 disarm() 解除残留的 SIGALRM 定时器
+     */
+    public function testDestructDisarmsActiveHeartbeat(): void
+    {
+        $conn = $this->createConnectionMock(4, true, false);
+        $heartbeat = ConsumerHeartbeat::start($conn);
+        $this->assertNotNull($heartbeat);
+        $this->assertSame([$heartbeat, 'tick'], pcntl_signal_get_handler(SIGALRM));
+
+        // 释放外部引用并模拟析构（pcntl 处理器数组本身持有引用，故显式调用 __destruct 验证）
+        $heartbeat->__destruct();
+
+        $this->assertSame(0, pcntl_alarm(0));
+        $this->assertSame(SIG_DFL, pcntl_signal_get_handler(SIGALRM));
+        $this->assertFalse(pcntl_async_signals());
+    }
+
+    /**
+     * 联动测试：Consumer 析构时若存在尚未 stop() 的活跃 ConsumerHeartbeat（如回调内 exit(0) 跳过 finally），
+     * 应先 disarm() 解除 SIGALRM 定时器，再执行 semaphore->release()，避免 Redis I/O 被异步 SIGALRM 干扰
+     */
+    public function testConsumerDestructDisarmsActiveHeartbeatBeforeReleasingSemaphore(): void
+    {
+        $conn = $this->createConnectionMock(4, true, false);
+        $heartbeat = ConsumerHeartbeat::start($conn);
+        $this->assertNotNull($heartbeat);
+        $this->assertGreaterThan(0, pcntl_alarm(4));
+
+        $alarmDuringRelease = null;
+        $alrmHandlerDuringRelease = null;
+        $asyncDuringRelease = null;
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())
+            ->method('release')
+            ->willReturnCallback(static function () use (&$alarmDuringRelease, &$alrmHandlerDuringRelease, &$asyncDuringRelease): void {
+                $alarmDuringRelease = pcntl_alarm(0);
+                $alrmHandlerDuringRelease = pcntl_signal_get_handler(SIGALRM);
+                $asyncDuringRelease = pcntl_async_signals();
+            });
+
+        $consumer = new Consumer($conn, $this->createMock(Routing::class), $this->createSilentLogger(), false, $semaphore);
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+        $this->setInaccessibleProperty($consumer, 'activeHeartbeat', $heartbeat);
+
+        unset($consumer);
+
+        $this->assertSame(0, $alarmDuringRelease, '执行 semaphore->release() 前 SIGALRM 闹钟应已清空');
+        $this->assertSame(SIG_DFL, $alrmHandlerDuringRelease, '执行 semaphore->release() 前 SIGALRM 处理器应已还原');
+        $this->assertFalse($asyncDuringRelease, '执行 semaphore->release() 前 pcntl_async_signals 应已关闭');
     }
 
     private function createConnectionMock(int $heartbeat, bool $connected = true, bool $writing = false)

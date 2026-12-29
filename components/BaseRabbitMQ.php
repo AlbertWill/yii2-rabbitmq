@@ -48,14 +48,14 @@ abstract class BaseRabbitMQ
         if ($this->ch) {
             try {
                 $this->ch->close();
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 // ignore on shutdown
             }
         }
         if ($this->conn && $this->conn->isConnected()) {
             try {
                 $this->conn->close();
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 // ignore on shutdown
             }
         }

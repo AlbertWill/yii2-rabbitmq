@@ -1046,6 +1046,8 @@ class ConsumerTest extends TestCase
         
         // 验证信号量仍然被持有
         $this->assertTrue($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'), 'Semaphore should still be acquired');
+        // 避免方法结束 $consumer 析构兜底触发 release() 干扰上方 expects(never) 断言
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', false);
     }
 
     /**
@@ -2080,5 +2082,231 @@ class ConsumerTest extends TestCase
         $this->assertFalse($this->getInaccessibleProperty($consumer, 'consumingStarted'), 'finally 应已复位 consumingStarted');
         // 再次调用应为 no-op（basic_cancel expects once）
         $consumer->stopConsuming();
+    }
+
+    /**
+     * 析构兜底测试：持有信号量且未走 finally / stopDaemon()，直接触发 __destruct()
+     * 应释放信号量 1 次，并先释放信号量再调用 parent::__destruct() 关闭通道与连接
+     */
+    public function testDestructReleasesHeldSemaphoreAndClosesConnection(): void
+    {
+        $events = [];
+
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'isConnected', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $channel->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(function () use (&$events): void {
+                $events[] = 'channel_close';
+            });
+
+        $connection->method('channel')->willReturn($channel);
+        $connection->method('isConnected')->willReturn(true);
+        $connection->expects($this->once())
+            ->method('close')
+            ->willReturnCallback(function () use (&$events): void {
+                $events[] = 'connection_close';
+            });
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())
+            ->method('release')
+            ->willReturnCallback(function () use (&$events): void {
+                $events[] = 'semaphore_release';
+            });
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createSilentLogger(), false, $semaphore);
+        $consumer->getChannel();
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+
+        // 模拟未经过 finally / stopDaemon() 直接析构（如业务回调内 exit(0)）
+        unset($consumer);
+
+        $this->assertSame(
+            ['semaphore_release', 'channel_close', 'connection_close'],
+            $events,
+            '析构应先释放信号量，再调用父类析构关闭通道与连接'
+        );
+    }
+
+    /**
+     * 幂等测试：通过 finally 释放后再触发 __destruct()，release() 全程只调用 1 次
+     */
+    public function testDestructDoesNotReleaseAgainAfterFinally(): void
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'isConnected', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $connection->method('channel')->willReturn($channel);
+        $connection->method('isConnected')->willReturn(false);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())->method('acquire_wait')->willReturn(true);
+        $semaphore->expects($this->once())->method('release');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createSilentLogger(), false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $consumer->consume());
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'));
+
+        // 显式触发析构不应重复释放
+        unset($consumer);
+    }
+
+    /**
+     * 幂等测试：通过 stopDaemon() 释放后再触发 __destruct()，release() 全程只调用 1 次
+     */
+    public function testDestructDoesNotReleaseAgainAfterStopDaemon(): void
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'isConnected', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_cancel', 'getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $connection->method('channel')->willReturn($channel);
+        $connection->method('isConnected')->willReturn(false);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())->method('release');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createMock(Logger::class), false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->getChannel();
+        $this->setInaccessibleProperty($consumer, 'consumingStarted', true);
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+
+        $consumer->stopDaemon();
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'));
+
+        // 显式触发析构不应重复释放
+        unset($consumer);
+    }
+
+    /**
+     * 析构健壮性测试：release() 与 logger->logDebug() 均抛出 \Error（非 \Exception）时，
+     * __destruct() 必须吞掉异常不产生未捕获致命错误，且仍执行 parent::__destruct() 关闭连接
+     */
+    public function testDestructSwallowsErrorFromReleaseAndLoggerAndStillClosesConnection(): void
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'isConnected', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $channel->expects($this->once())->method('close');
+
+        $connection->method('channel')->willReturn($channel);
+        $connection->method('isConnected')->willReturn(true);
+        $connection->expects($this->once())->method('close');
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())
+            ->method('release')
+            ->willThrowException(new \Error('Redis connection already destroyed during shutdown'));
+
+        $logger = $this->createMock(Logger::class);
+        $logger->method('logDebug')
+            ->willThrowException(new \Error('Logger/STDOUT unavailable during shutdown'));
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $logger, false, $semaphore);
+        $consumer->getChannel();
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+
+        // 不应抛出任何 \Throwable，且 channel/connection 的 close() 必须仍被调用
+        unset($consumer);
+    }
+
+    /**
+     * 幂等重入测试：调用 semaphore->release() 前 semaphoreAcquired 已置为 false，
+     * 即使 release() 执行期间被异步信号重入 stopDaemon()，也不会重复调用 release()
+     */
+    public function testReleaseSemaphoreClearsFlagBeforeReleasePreventingReentrancy(): void
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'isConnected', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $connection->method('channel')->willReturn($channel);
+        $connection->method('isConnected')->willReturn(false);
+
+        $consumer = null;
+        $flagDuringRelease = null;
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())
+            ->method('release')
+            ->willReturnCallback(function () use (&$consumer, &$flagDuringRelease): void {
+                $flagDuringRelease = $this->getInaccessibleProperty($consumer, 'semaphoreAcquired');
+                // 模拟极端异步信号重入 stopDaemon()
+                $consumer->stopDaemon();
+            });
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createMock(Logger::class), false, $semaphore);
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+
+        $this->invokeMethod($consumer, 'releaseSemaphore', []);
+
+        $this->assertFalse($flagDuringRelease, '调用 semaphore->release() 之前应已将 semaphoreAcquired 置为 false');
+    }
+
+    /**
+     * Fork 隔离测试：若当前 PID 与获取信号量时的 owner PID 不一致（pcntl_fork() 子进程），
+     * 析构时不得释放父进程持有的信号量名额，但仍应关闭连接
+     */
+    public function testDestructDoesNotReleaseParentSemaphoreInForkedChildPid(): void
+    {
+        if (!function_exists('getmypid') || !is_int(getmypid())) {
+            $this->markTestSkipped('getmypid() is required for fork PID guard test.');
+        }
+
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'isConnected', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $connection->method('channel')->willReturn($channel);
+        $connection->method('isConnected')->willReturn(true);
+        $connection->expects($this->once())->method('close');
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->never())->method('release');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createSilentLogger(), false, $semaphore);
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+        // 模拟父进程 PID 与当前进程不同
+        $this->setInaccessibleProperty($consumer, 'semaphoreOwnerPid', getmypid() + 100000);
+
+        unset($consumer);
     }
 }

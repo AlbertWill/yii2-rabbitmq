@@ -373,6 +373,46 @@ final class ConsumerHeartbeat
     }
 
     /**
+     * 析构兜底：若回调内直接 exit() 跳过 finally，则解除残留的 SIGALRM 定时器
+     */
+    public function __destruct()
+    {
+        $this->disarm();
+    }
+
+    /**
+     * 仅停止 SIGALRM 心跳定时器并禁止后续 tick()（不重发/不解封延迟的终止信号）
+     *
+     * 用于进程析构阶段（如业务回调内直接调用 exit() 跳过 finally）的兜底清理：
+     * 防止析构期间执行 Redis 信号量释放等 I/O 时被残留的 SIGALRM 异步中断，
+     * 同时避免在进程已退出阶段向自身重发/解封 SIGTERM/SIGINT/SIGHUP 触发重连或立即强杀。
+     */
+    public function disarm(): void
+    {
+        if ($this->stopped) {
+            return;
+        }
+        $this->stopped = true;
+        $this->caughtDeferredSignals = [];
+
+        if (
+            function_exists('pcntl_signal_get_handler')
+            && function_exists('pcntl_signal')
+            && function_exists('pcntl_alarm')
+            && pcntl_signal_get_handler(SIGALRM) === [$this, 'tick']
+        ) {
+            // 先忽略再清闹钟最后还原，丢弃回调期间可能滞留的 SIGALRM
+            pcntl_signal(SIGALRM, SIG_IGN);
+            pcntl_alarm(0);
+            pcntl_signal(SIGALRM, $this->previousHandler);
+        }
+
+        if (function_exists('pcntl_async_signals')) {
+            pcntl_async_signals($this->previousAsync);
+        }
+    }
+
+    /**
      * 停止心跳定时器并还原进程信号状态（幂等）
      */
     public function stop(): void

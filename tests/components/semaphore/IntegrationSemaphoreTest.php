@@ -709,5 +709,178 @@ class IntegrationSemaphoreTest extends TestCase
         // 清理 B
         $semaphoreB->release();
     }
+
+    /**
+     * 真实子进程集成测试：
+     * 子进程通过 Consumer::consume() 获取真实 Redis ZsetSemaphore（limit=1, ttl=300），
+     * 并在开启 ConsumerHeartbeat（heartbeat=2，SIGALRM 活跃）的消息回调中直接调用 exit(0) 绕过 finally。
+     * 验证：
+     * 1. 子进程退出码为 0；
+     * 2. 退出后 Redis 对应 key 已被 __destruct() 立刻清理（ZCARD === 0 且 TTL === -2）；
+     * 3. 新进程/新实例可立即抢占该 limit=1 的名额。
+     */
+    public function testConsumerExitZeroReleasesRealZsetSemaphoreImmediately()
+    {
+        if (!function_exists('proc_open')) {
+            $this->markTestSkipped('proc_open() is required for real subprocess exit(0) verification.');
+        }
+
+        $key = $this->generateTestKey('test:semaphore:zset:exit-destruct');
+        $bootstrapPath = realpath(__DIR__ . '/../../bootstrap.php');
+        $configPath = __DIR__ . '/../../config.local.php';
+        $vendorPath = $this->getVendorPath();
+
+        $script = <<<'PHP'
+<?php declare(strict_types=1);
+
+require %BOOTSTRAP%;
+
+use mikemadisonweb\rabbitmq\components\Consumer;
+use mikemadisonweb\rabbitmq\components\Logger;
+use mikemadisonweb\rabbitmq\components\Routing;
+use mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore;
+use PhpAmqpLib\Channel\AMQPChannel;
+use PhpAmqpLib\Connection\AMQPLazyConnection;
+use PhpAmqpLib\Message\AMQPMessage;
+use yii\console\Application;
+use yii\redis\Connection;
+
+$key = %KEY%;
+$configPath = %CONFIG_PATH%;
+$testConfig = file_exists($configPath) ? require $configPath : [];
+
+$host = $testConfig['redis']['host'] ?? getenv('REDIS_HOST') ?: ($_ENV['REDIS_HOST'] ?? 'localhost');
+$port = (int)($testConfig['redis']['port'] ?? getenv('REDIS_PORT') ?: ($_ENV['REDIS_PORT'] ?? 6379));
+$database = (int)($testConfig['redis']['database'] ?? getenv('REDIS_DATABASE') ?: ($_ENV['REDIS_DATABASE'] ?? 0));
+$password = $testConfig['redis']['password'] ?? getenv('REDIS_PASSWORD') ?: ($_ENV['REDIS_PASSWORD'] ?? null);
+if ($password === '') {
+    $password = null;
+}
+
+$redisConfig = [
+    'hostname' => $host,
+    'port' => $port,
+    'database' => $database,
+];
+if ($password !== null && $password !== '') {
+    $redisConfig['password'] = $password;
+}
+
+new Application([
+    'id' => 'subprocess-exit-test',
+    'basePath' => dirname(%BOOTSTRAP%),
+    'vendorPath' => %VENDOR_PATH%,
+    'components' => [
+        'rabbitmq' => new class extends \yii\base\Component {},
+    ],
+]);
+
+$redis = new Connection($redisConfig);
+$logger = new Logger();
+$logger->options = [
+    'log' => false,
+    'category' => 'application',
+    'print_console' => false,
+    'system_memory' => false,
+];
+
+$semaphore = new ZsetSemaphore($redis, $key, 1, $logger, 300, 1);
+
+$channel = new class extends AMQPChannel {
+    public $callbacks = [];
+    public function __construct() {}
+    public function getChannelId() { return 1; }
+    public function basic_consume($queue = '', $consumer_tag = '', $no_local = false, $no_ack = false, $exclusive = false, $nowait = false, $callback = null, $ticket = null, $arguments = [])
+    {
+        $this->callbacks[$consumer_tag] = $callback;
+        return $consumer_tag;
+    }
+    public function wait($allowed_methods = null, $non_blocking = false, $timeout = 0)
+    {
+        foreach ($this->callbacks as $cb) {
+            $cb(new AMQPMessage('payload'));
+        }
+    }
+    public function close($reply_code = 0, $reply_text = '', $method_sig = [0, 0]) {}
+};
+
+$conn = new class($channel) extends AMQPLazyConnection {
+    private $stubChannel;
+    public function __construct($stubChannel) { $this->stubChannel = $stubChannel; }
+    public function connectOnConstruct(): bool { return false; }
+    public function channel($channel_id = null) { return $this->stubChannel; }
+    public function getHeartbeat() { return 2; }
+    public function isConnected() { return true; }
+    public function isWriting() { return false; }
+    public function checkHeartBeat() {}
+    public function close($reply_code = 0, $reply_text = '', $method_sig = [0, 0]) {}
+    public function __destruct() {}
+};
+
+$routing = new class($conn) extends Routing {
+    public function __construct($conn) {}
+    public function declareAll(): bool { return true; }
+};
+
+$consumer = new Consumer($conn, $routing, $logger, false, $semaphore);
+$consumer->setQueues([
+    'test-exit-queue' => static function (AMQPMessage $msg) use ($redis, $key): void {
+        $card = (int)$redis->__call('zcard', [$key]);
+        echo "ACQUIRED:{$card}\n";
+        if (function_exists('fflush')) {
+            fflush(STDOUT);
+        }
+        // 模拟业务回调捕获特定异常后直接 exit(0)，跳过 onReceive/consume 的 finally 块
+        exit(0);
+    },
+]);
+
+// 放入容器单例模拟真实 Yii2 运行时生命周期
+\Yii::$container->setSingleton('test.exit.consumer', static function () use ($consumer) {
+    return $consumer;
+});
+\Yii::$container->get('test.exit.consumer');
+
+$consumer->consume();
+PHP;
+
+        $script = str_replace(
+            ['%BOOTSTRAP%', '%KEY%', '%CONFIG_PATH%', '%VENDOR_PATH%'],
+            [var_export($bootstrapPath, true), var_export($key, true), var_export($configPath, true), var_export($vendorPath, true)],
+            $script
+        );
+
+        $descriptors = [
+            0 => ['pipe', 'r'],
+            1 => ['pipe', 'w'],
+            2 => ['pipe', 'w'],
+        ];
+
+        $process = proc_open(escapeshellarg(PHP_BINARY), $descriptors, $pipes);
+        $this->assertIsResource($process, '应成功启动 PHP 子进程');
+
+        fwrite($pipes[0], $script);
+        fclose($pipes[0]);
+
+        $stdout = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+
+        $stderr = stream_get_contents($pipes[2]);
+        fclose($pipes[2]);
+
+        $exitCode = proc_close($process);
+
+        $this->assertSame(0, $exitCode, "子进程退出码应为 0，stdout: {$stdout}, stderr: {$stderr}");
+        $this->assertStringContainsString('ACQUIRED:1', $stdout, "子进程应成功获取信号量并进入回调，stdout: {$stdout}, stderr: {$stderr}");
+
+        // 退出后信号量 key 应被 Consumer::__destruct() 立即清理
+        $this->assertEquals(0, self::$redis->__call('zcard', [$key]), '子进程 exit(0) 后 ZCARD 应立即为 0');
+        $this->assertEquals(-2, self::$redis->__call('ttl', [$key]), '子进程 exit(0) 后空 key 应被 DEL（TTL === -2）');
+
+        // 新实例可立即抢占 limit=1 的名额
+        $nextSemaphore = $this->createZsetSemaphore(self::$redis, $key, 1, 300, 1);
+        $this->assertTrue($nextSemaphore->acquire(), '子进程 exit(0) 释放后，新进程应能立即抢占名额');
+        $nextSemaphore->release();
+    }
 }
 
