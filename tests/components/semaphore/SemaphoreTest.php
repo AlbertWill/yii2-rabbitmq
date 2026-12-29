@@ -436,5 +436,221 @@ class SemaphoreTest extends TestCase
         // 验证确实等待了（至少 1ms）
         $this->assertGreaterThanOrEqual(0.001, $endTime - $startTime);
     }
+
+    /**
+     * 回归测试：yii\redis\Connection::open() 建连失败抛出的是 \yii\db\Exception（非 SocketException），
+     * executeWithRetry() 应对建连失败执行重试并在恢复后成功返回
+     */
+    public function testExecuteWithRetryRetriesOnOpenDbExceptionAndSucceeds()
+    {
+        $redis = $this->getMockBuilder(Connection::class)
+            ->setMethods(['getIsActive', 'open', 'close', '__call'])
+            ->getMock();
+        $redis->expects($this->exactly(3))
+            ->method('getIsActive')
+            ->willReturnOnConsecutiveCalls(false, false, false);
+        $redis->expects($this->exactly(3))
+            ->method('open')
+            ->willReturnOnConsecutiveCalls(
+                $this->throwException(new \yii\db\Exception('Failed to open redis DB connection (tcp://127.0.0.1:6379, database=0): 111 - Connection refused')),
+                $this->throwException(new \yii\db\Exception('Failed to open DB connection.')),
+                null
+            );
+        $redis->expects($this->exactly(2))
+            ->method('close');
+        $redis->expects($this->once())
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willReturn('ok');
+
+        $semaphore = $this->createTestSemaphore($redis, 'test:key', 10);
+        $this->setInaccessibleProperty($semaphore, 'retryInterval', 0);
+
+        $result = $this->invokeMethod($semaphore, 'executeWithRetry', [
+            function () use ($redis) {
+                return $redis->eval('return "ok"', 0, [], []);
+            }
+        ]);
+
+        $this->assertSame('ok', $result);
+    }
+
+    /**
+     * 回归测试：open() 连续建连失败抛 \yii\db\Exception 达到最大重试次数后抛出 RuntimeException（保留原始异常）
+     */
+    public function testExecuteWithRetryFailsAfterMaxRetriesOnOpenDbException()
+    {
+        $redis = $this->getMockBuilder(Connection::class)
+            ->setMethods(['getIsActive', 'open', 'close', '__call'])
+            ->getMock();
+        $redis->expects($this->exactly(3))
+            ->method('getIsActive')
+            ->willReturn(false);
+        $redis->expects($this->exactly(3))
+            ->method('open')
+            ->willThrowException(new \yii\db\Exception('Failed to open DB connection.'));
+        $redis->expects($this->exactly(2))
+            ->method('close');
+        $redis->expects($this->never())
+            ->method('__call');
+
+        $semaphore = $this->createTestSemaphore($redis, 'test:key', 10);
+        $this->setInaccessibleProperty($semaphore, 'retryInterval', 0);
+
+        try {
+            $this->invokeMethod($semaphore, 'executeWithRetry', [
+                function () use ($redis) {
+                    return $redis->eval('return 1', 0, [], []);
+                }
+            ]);
+            $this->fail('应当抛出 RuntimeException');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('failed after 3 attempts', $e->getMessage());
+            $this->assertInstanceOf(\yii\db\Exception::class, $e->getPrevious());
+        }
+    }
+
+    /**
+     * 回归测试：先发生 SocketException 触发重连，重连期间 open() 抛 \yii\db\Exception 时不应中断剩余重试次数
+     */
+    public function testExecuteWithRetryContinuesAfterSocketExceptionFollowedByOpenDbException()
+    {
+        $redis = $this->getMockBuilder(Connection::class)
+            ->setMethods(['getIsActive', 'open', 'close', '__call'])
+            ->getMock();
+        $redis->expects($this->exactly(3))
+            ->method('getIsActive')
+            ->willReturnOnConsecutiveCalls(true, false, false);
+        $redis->expects($this->exactly(2))
+            ->method('open')
+            ->willReturnOnConsecutiveCalls(
+                $this->throwException(new \yii\db\Exception('Failed to open redis DB connection: Connection refused')),
+                null
+            );
+        $redis->expects($this->exactly(2))
+            ->method('close');
+        $redis->expects($this->exactly(2))
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willReturnOnConsecutiveCalls(
+                $this->throwException(new SocketException('Failed to read from socket')),
+                'recovered'
+            );
+
+        $semaphore = $this->createTestSemaphore($redis, 'test:key', 10);
+        $this->setInaccessibleProperty($semaphore, 'retryInterval', 0);
+
+        $result = $this->invokeMethod($semaphore, 'executeWithRetry', [
+            function () use ($redis) {
+                return $redis->eval('return "recovered"', 0, [], []);
+            }
+        ]);
+
+        $this->assertSame('recovered', $result);
+    }
+
+    /**
+     * 回归测试：open() 内部 AUTH/SELECT 返回 Redis 协议错误（"Redis error: ..."）属于配置/权限错误，
+     * 不应重试，但应调用 close() 清理 yii2-redis 已放入连接池的半开 socket
+     */
+    public function testExecuteWithRetryDoesNotRetryOpenRedisProtocolError()
+    {
+        $redis = $this->getMockBuilder(Connection::class)
+            ->setMethods(['getIsActive', 'open', 'close', '__call'])
+            ->getMock();
+        $redis->expects($this->once())
+            ->method('getIsActive')
+            ->willReturn(false);
+        $redis->expects($this->once())
+            ->method('open')
+            ->willThrowException(new \yii\db\Exception('Redis error: ERR invalid password'));
+        $redis->expects($this->once())
+            ->method('close');
+        $redis->expects($this->never())
+            ->method('__call');
+
+        $semaphore = $this->createTestSemaphore($redis, 'test:key', 10);
+        $this->setInaccessibleProperty($semaphore, 'retryInterval', 0);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Redis semaphore operation failed: Redis error: ERR invalid password');
+
+        $this->invokeMethod($semaphore, 'executeWithRetry', [
+            function () use ($redis) {
+                return $redis->eval('return 1', 0, [], []);
+            }
+        ]);
+    }
+
+    /**
+     * 回归测试：操作阶段（$duringConnect === false）即使抛出非 "Redis error:" 开头的 \yii\db\Exception
+     * （如 parseResponse 的非法响应错误），也不应误重试
+     */
+    public function testExecuteWithRetryDoesNotRetryNonProtocolDbExceptionDuringOperation()
+    {
+        $redis = $this->getMockBuilder(Connection::class)
+            ->setMethods(['getIsActive', 'open', 'close', '__call'])
+            ->getMock();
+        $redis->expects($this->once())
+            ->method('getIsActive')
+            ->willReturn(true);
+        $redis->expects($this->never())
+            ->method('open');
+        $redis->expects($this->never())
+            ->method('close');
+        $redis->expects($this->once())
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willThrowException(new \yii\db\Exception('Received illegal data from redis: garbage'));
+
+        $semaphore = $this->createTestSemaphore($redis, 'test:key', 10);
+        $this->setInaccessibleProperty($semaphore, 'retryInterval', 0);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Received illegal data from redis: garbage');
+
+        $this->invokeMethod($semaphore, 'executeWithRetry', [
+            function () use ($redis) {
+                return $redis->eval('return 1', 0, [], []);
+            }
+        ]);
+    }
+
+    /**
+     * 回归测试：PHP 8 + Redis 集群下重试前调用 close() 可能抛 \TypeError（属于 \Throwable 而非 \Exception），
+     * 应被静默忽略并继续完成重试
+     */
+    public function testExecuteWithRetryIgnoresTypeErrorFromCloseDuringRetry()
+    {
+        $redis = $this->getMockBuilder(Connection::class)
+            ->setMethods(['getIsActive', 'open', 'close', '__call'])
+            ->getMock();
+        $redis->expects($this->exactly(2))
+            ->method('getIsActive')
+            ->willReturnOnConsecutiveCalls(true, false);
+        $redis->expects($this->once())
+            ->method('open');
+        $redis->expects($this->once())
+            ->method('close')
+            ->willThrowException(new \TypeError('fwrite(): Argument #1 ($stream) must be an open stream resource'));
+        $redis->expects($this->exactly(2))
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willReturnOnConsecutiveCalls(
+                $this->throwException(new SocketException('Failed to read from socket')),
+                'ok'
+            );
+
+        $semaphore = $this->createTestSemaphore($redis, 'test:key', 10);
+        $this->setInaccessibleProperty($semaphore, 'retryInterval', 0);
+
+        $result = $this->invokeMethod($semaphore, 'executeWithRetry', [
+            function () use ($redis) {
+                return $redis->eval('return "ok"', 0, [], []);
+            }
+        ]);
+
+        $this->assertSame('ok', $result);
+    }
 }
 

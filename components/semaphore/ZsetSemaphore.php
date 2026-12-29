@@ -90,6 +90,7 @@ LUA;
         $ok = $this->evalLua($lua, [$this->key], [$this->token, $this->limit, $this->ttl]) === 1;
         if ($ok) {
             $this->lastHeartbeatAt = time();
+            $this->slotLost = false;
         }
         return $ok;
     }
@@ -118,6 +119,7 @@ LUA;
 
         $this->evalLua($lua, [$this->key], [$this->token]);
         $this->lastHeartbeatAt = 0;
+        $this->slotLost = false;
     }
 
     /**
@@ -144,8 +146,15 @@ local token = ARGV[1]
 local ttl = tonumber(ARGV[2])
 local now = tonumber(redis.call('TIME')[1])
 
--- 仅当本 token 仍有效时续期；已过期不重新占坑，防止超限
-if redis.call('ZSCORE', key, token) == false then
+-- 仅当本 token 仍有效（存在且未过期）时续期；已过期不重新占坑，防止超限和掩盖 ttl 过短
+local score = redis.call('ZSCORE', key, token)
+if not score or tonumber(score) <= now then
+    if score then
+        redis.call('ZREM', key, token)
+        if redis.call('ZCARD', key) == 0 then
+            redis.call('DEL', key)
+        end
+    end
     return 0
 end
 
@@ -158,13 +167,20 @@ LUA;
         // 无论续期成功还是名额已丢失都推进节流窗口；
         // 注意 evalLua 抛异常时不会执行到这里，lastHeartbeatAt 保持原值（下次 heartbeat 立即重试）
         $this->lastHeartbeatAt = $now;
-        // 名额丢失 = 本进程消费不再受 limit 保护，输出红色告警；用独立时钟节流，不依赖上面的窗口
-        if ($result === 0 && ($now - $this->lastLostWarningAt) >= $this->heartbeatInterval) {
-            $this->lastLostWarningAt = $now;
-            $this->logger->printInfo(
-                "[Semaphore] 信号量名额已丢失，本进程消费不再受 limit 保护，请尽快排查并重启该消费者! key:{$this->key}",
-                Console::FG_RED
-            );
+        if ($result === 1) {
+            $this->slotLost = false;
+        } elseif ($result === 0) {
+            $this->slotLost = true;
+            // 名额丢失 = 本进程消费不再受 limit 保护，输出红色告警并写入 Yii::error；用独立时钟节流，不依赖上面的窗口
+            if (($now - $this->lastLostWarningAt) >= $this->heartbeatInterval) {
+                $this->lastLostWarningAt = $now;
+                $warning = "[Semaphore] 信号量名额已丢失，本进程消费不再受 limit 保护，请尽快排查并重启该消费者! key:{$this->key}";
+                $this->logger->printInfo($warning, Console::FG_RED);
+                $category = (is_array($this->logger->options) && !empty($this->logger->options['category']))
+                    ? $this->logger->options['category']
+                    : 'application';
+                \Yii::error($warning, $category);
+            }
         }
     }
 

@@ -12,6 +12,24 @@ use yii\redis\Connection;
 abstract class Semaphore
 {
     /**
+     * 名额丢失策略：优雅停止消费并退出循环（交由 Supervisor/systemd/K8s 重启重新抢占名额）
+     */
+    const ON_LOST_EXIT = 'exit';
+
+    /**
+     * 名额丢失策略：仅记录错误日志和控制台告警，继续消费
+     */
+    const ON_LOST_CONTINUE = 'continue';
+
+    /**
+     * 允许的名额丢失策略列表
+     */
+    const VALID_ON_LOST_POLICIES = [
+        self::ON_LOST_EXIT,
+        self::ON_LOST_CONTINUE,
+    ];
+
+    /**
      * @var string Redis key
      */
     protected $key;
@@ -58,6 +76,11 @@ abstract class Semaphore
      * @var Logger Logger 实例
      */
     protected $logger;
+
+    /**
+     * @var bool 最近一次心跳是否检测到信号量名额已丢失
+     */
+    protected $slotLost = false;
 
     /**
      * 构造函数
@@ -163,6 +186,16 @@ abstract class Semaphore
     }
 
     /**
+     * 返回信号量名额是否已丢失（如 ZsetSemaphore 心跳时发现 token 已过期或被回收）
+     *
+     * @return bool
+     */
+    public function isSlotLost(): bool
+    {
+        return $this->slotLost;
+    }
+
+    /**
      * 执行 Lua 脚本的辅助方法
      * 自动处理 Redis 连接断开和重试
      *
@@ -205,6 +238,31 @@ abstract class Semaphore
     }
 
     /**
+     * 判断异常是否为可重试的 Redis 连接/网络类异常
+     *
+     * - SocketException：读写/断连等套接字异常，始终可重试
+     * - 建连阶段（ensureConnection / open()）抛出的 \yii\db\Exception：
+     *   yii\redis\Connection::open() 在 stream_socket_client 失败时抛出基类 \yii\db\Exception；
+     *   但 open() 内部 AUTH/SELECT 返回的 Redis 协议错误（消息以 "Redis error:" 开头）属于配置/权限错误，不重试
+     *
+     * @param \Exception $e
+     * @param bool $duringConnect 是否发生在建连阶段（ensureConnection）
+     * @return bool
+     */
+    protected function isRetryableException(\Exception $e, bool $duringConnect = false): bool
+    {
+        if ($e instanceof \yii\redis\SocketException) {
+            return true;
+        }
+
+        if ($duringConnect && $e instanceof \yii\db\Exception) {
+            return strpos($e->getMessage(), 'Redis error:') !== 0;
+        }
+
+        return false;
+    }
+
+    /**
      * 执行带重试的 Redis 操作
      * 当遇到连接异常时自动重试，适用于长时间运行的消费者进程
      *
@@ -217,21 +275,44 @@ abstract class Semaphore
         $lastException = null;
 
         for ($attempt = 0; $attempt < $this->maxRetries; $attempt++) {
+            $duringConnect = false;
             try {
                 // 确保连接是活跃的
+                $duringConnect = true;
                 $this->ensureConnection();
+                $duringConnect = false;
 
                 // 执行操作
                 return $operation();
-            } catch (\yii\redis\SocketException $e) {
-                // Redis 连接异常，尝试重连
+            } catch (\Exception $e) {
+                if (!$this->isRetryableException($e, $duringConnect)) {
+                    // 建连阶段 AUTH/SELECT 失败时 yii2-redis 已将 socket 存入连接池，需关闭清理避免残留半开连接
+                    if ($duringConnect) {
+                        try {
+                            $this->redis->close();
+                        } catch (\Throwable $closeEx) {
+                            // 忽略关闭时的异常
+                        }
+                    }
+
+                    // 其他异常（如 Lua 脚本错误、Redis 命令错误、AUTH 密码错误等）直接抛出，不重试。
+                    // yii\db\Exception 的 code 是字符串，而 RuntimeException 的 code 必须是 int，
+                    // 不转换的话这里会抛出 \Error，穿透上层只捕获 \Exception 的兜底逻辑
+                    throw new \RuntimeException(
+                        "Redis semaphore operation failed: " . $e->getMessage(),
+                        (int) $e->getCode(),
+                        $e
+                    );
+                }
+
+                // Redis 连接/建连异常，尝试重连
                 $lastException = $e;
 
                 if ($attempt < $this->maxRetries - 1) {
                     // 关闭旧连接并等待后重试
                     try {
                         $this->redis->close();
-                    } catch (\Exception $closeEx) {
+                    } catch (\Throwable $closeEx) {
                         // 忽略关闭时的异常
                     }
 
@@ -245,15 +326,6 @@ abstract class Semaphore
                 }
                 // 最后一次重试失败，抛出异常
                 break;
-            } catch (\Exception $e) {
-                // 其他异常（如 Lua 脚本错误、Redis 命令错误等）直接抛出，不重试。
-                // yii\db\Exception 的 code 是字符串，而 RuntimeException 的 code 必须是 int，
-                // 不转换的话这里会抛出 \Error，穿透上层只捕获 \Exception 的兜底逻辑
-                throw new \RuntimeException(
-                    "Redis semaphore operation failed: " . $e->getMessage(),
-                    (int) $e->getCode(),
-                    $e
-                );
             }
         }
 

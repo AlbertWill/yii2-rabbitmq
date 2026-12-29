@@ -1561,4 +1561,524 @@ class ConsumerTest extends TestCase
             $this->assertEqualsWithDelta($seconds, $timeouts[$i], 0.05, '第 ' . ($i + 1) . ' 段等待的时长');
         }
     }
+
+    /**
+     * 回归测试：stopDaemon() 时若 AMQP 连接已断开导致 basic_cancel() 抛异常，
+     * 必须忽略取消异常、复位 consumingStarted 并必定执行 releaseSemaphore()；
+     * 后续 maybeStopConsumer() 不得再次触发 basic_cancel() 抛异常。
+     */
+    public function testStopDaemonReleasesSemaphoreEvenWhenStopConsumingThrows()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_cancel'])
+            ->getMock();
+        $channel->expects($this->once())
+            ->method('basic_cancel')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPConnectionClosedException('Connection already closed'));
+        $connection->method('channel')->willReturn($channel);
+
+        $routing = $this->createMock(Routing::class);
+        $logger = $this->createMock(Logger::class);
+        $logger->expects($this->once())
+            ->method('printInfo');
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())
+            ->method('release');
+
+        $consumer = new Consumer($connection, $routing, $logger, false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->getChannel();
+        $this->setInaccessibleProperty($consumer, 'consumingStarted', true);
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+
+        // 不应抛出异常，且必须释放信号量
+        $consumer->stopDaemon();
+
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'consumingStarted'), 'consumingStarted 应已复位为 false');
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'), '信号量应已释放');
+        // 后续 maybeStopConsumer() 返回 true 且不再调用 basic_cancel()（expects once 已保证）
+        $this->assertTrue($this->invokeMethod($consumer, 'maybeStopConsumer', []));
+    }
+
+    /**
+     * 回归测试：默认策略 on_lost=exit 下，心跳检测到信号量名额丢失后应立即取消订阅并优雅退出消费循环，
+     * 不再继续消费（避免长期超限裸奔），也不再对已丢失名额重复调用 release()
+     */
+    public function testConsumeGracefullyExitsWhenSemaphoreSlotLostWithExitPolicy()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $channel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($channel) {
+            $channel->callbacks[$tag] = $cb;
+        });
+        // 模拟 basic_cancel 被调用（即便 mock 未清空 callbacks，forceStop 也应让循环立即退出）
+        $channel->expects($this->once())
+            ->method('basic_cancel');
+        // 只能等待 1 次；名额丢失后必须退出，不能进入第 2 次 wait()
+        $channel->expects($this->once())
+            ->method('wait')
+            ->willReturn(null);
+        $connection->method('channel')->willReturn($channel);
+
+        $routing = $this->createMock(Routing::class);
+        $logger = $this->createMock(Logger::class);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->method('acquire_wait')->willReturn(true);
+        $semaphore->method('getHeartbeatInterval')->willReturn(100);
+        $semaphore->expects($this->once())->method('heartbeat');
+        $semaphore->method('isSlotLost')->willReturn(true);
+        // 名额已丢失，finally 中不应重复调用 Redis release()
+        $semaphore->expects($this->never())->method('release');
+
+        $consumer = new Consumer($connection, $routing, $logger, false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setIdleTimeout(60);
+        // 默认策略即为 ON_LOST_EXIT
+        $this->assertSame(Semaphore::ON_LOST_EXIT, $consumer->getSemaphoreOnLost());
+
+        $exitCode = $consumer->consume();
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $exitCode);
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'));
+    }
+
+    /**
+     * 回归测试：策略 on_lost=continue 下，名额丢失后仅告警并继续消费循环，不中断进程
+     */
+    public function testConsumeContinuesWhenSemaphoreSlotLostWithContinuePolicy()
+    {
+        $waitCalls = 0;
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $channel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($channel) {
+            $channel->callbacks[$tag] = $cb;
+        });
+        $channel->expects($this->never())
+            ->method('basic_cancel');
+        // 第 1 次 wait 后名额已丢失，但因为 on_lost=continue，应继续进入第 2 次 wait
+        $channel->expects($this->exactly(2))
+            ->method('wait')
+            ->willReturnCallback(function () use (&$waitCalls, $channel) {
+                $waitCalls++;
+                if ($waitCalls >= 2) {
+                    $channel->callbacks = [];
+                }
+            });
+        $connection->method('channel')->willReturn($channel);
+
+        $routing = $this->createMock(Routing::class);
+        $logger = $this->createMock(Logger::class);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->method('acquire_wait')->willReturn(true);
+        $semaphore->method('getHeartbeatInterval')->willReturn(100);
+        $semaphore->expects($this->exactly(2))->method('heartbeat');
+        $semaphore->method('isSlotLost')->willReturn(true);
+        $semaphore->expects($this->once())->method('release');
+
+        $consumer = new Consumer($connection, $routing, $logger, false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setIdleTimeout(60);
+        $consumer->setSemaphoreOnLost(Semaphore::ON_LOST_CONTINUE);
+
+        $exitCode = $consumer->consume();
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $exitCode);
+    }
+
+    public function testSetSemaphoreOnLostRejectsInvalidPolicy()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $consumer = new Consumer(
+            $connection,
+            $this->createMock(Routing::class),
+            $this->createMock(Logger::class),
+            false
+        );
+
+        $this->expectException(\InvalidArgumentException::class);
+        $consumer->setSemaphoreOnLost('invalid_policy');
+    }
+
+    /**
+     * 回归测试：分段等待（$sliced = true）中途 AMQPTimeoutException 醒来续期时，
+     * 若检测到名额丢失且 on_lost=exit，应立即停止消费并退出，不能继续等到 idle_timeout
+     */
+    public function testConsumeExitsWhenSlotLostOnSlicedWaitTimeout()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $channel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($channel) {
+            $channel->callbacks[$tag] = $cb;
+        });
+        $channel->expects($this->once())
+            ->method('basic_cancel');
+        // 分段等待第 1 次 wait(10) 超时醒来，检测到名额丢失后必须退出，不能进入第 2 次 wait
+        $channel->expects($this->once())
+            ->method('wait')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPTimeoutException('Timeout'));
+        $connection->method('channel')->willReturn($channel);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->method('acquire_wait')->willReturn(true);
+        $semaphore->method('getHeartbeatInterval')->willReturn(10); // < idle_timeout(60) 触发分段等待
+        $semaphore->expects($this->once())->method('heartbeat');
+        $semaphore->method('isSlotLost')->willReturn(true);
+        $semaphore->expects($this->never())->method('release');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createMock(Logger::class), false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setIdleTimeout(60);
+        $consumer->setIdleTimeoutExitCode(5);
+
+        $exitCode = $consumer->consume();
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $exitCode, '分段等待中途名额丢失应优雅退出而非继续等待 idle_timeout');
+    }
+
+    /**
+     * 回归测试：AMQP 断线重连（mqClosedException）耗时较长导致信号量过期时，
+     * 重连后调用 heartbeatSemaphore() 检测到名额丢失，应按 on_lost=exit 取消订阅并立即退出
+     */
+    public function testConsumeExitsWhenSlotLostAfterMqReconnect()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'reconnect', 'isConnected', 'close'])
+            ->getMock();
+        $oldChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+        $newChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+
+        $oldChannel->method('getChannelId')->willReturn(1);
+        $oldChannel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($oldChannel) {
+            $oldChannel->callbacks[$tag] = $cb;
+        });
+        $oldChannel->expects($this->once())
+            ->method('wait')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPConnectionClosedException('Broken pipe'));
+
+        $newChannel->method('getChannelId')->willReturn(2);
+        $newChannel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($newChannel) {
+            $newChannel->callbacks[$tag] = $cb;
+        });
+        // 重连 setup() 后 heartbeatSemaphore() 检测到名额丢失，应立即在新通道上取消订阅且不进入 wait()
+        $newChannel->expects($this->once())
+            ->method('basic_cancel');
+        $newChannel->expects($this->never())
+            ->method('wait');
+
+        $connection->expects($this->once())->method('reconnect');
+        $connection->expects($this->exactly(2))
+            ->method('channel')
+            ->willReturnOnConsecutiveCalls($oldChannel, $newChannel);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->method('acquire_wait')->willReturn(true);
+        $semaphore->method('getHeartbeatInterval')->willReturn(100);
+        $semaphore->expects($this->once())->method('heartbeat');
+        $semaphore->method('isSlotLost')->willReturn(true);
+        $semaphore->expects($this->never())->method('release');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createMock(Logger::class), false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setIdleTimeout(60);
+        $consumer->setMaxReconnectAttempts(3);
+        $consumer->setReconnectDelay(0);
+
+        $exitCode = $consumer->consume();
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $exitCode);
+    }
+
+    /**
+     * 回归测试：通道重建（channelClosedException）后 heartbeatSemaphore() 检测到名额丢失时，
+     * 应立即提前返回跳过 sleep($delay) 并优雅退出循环
+     */
+    public function testConsumeExitsImmediatelyWhenSlotLostAfterChannelRebuild()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'close'])
+            ->getMock();
+        $oldChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+        $newChannel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+
+        $oldChannel->method('getChannelId')->willReturn(1);
+        $oldChannel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($oldChannel) {
+            $oldChannel->callbacks[$tag] = $cb;
+        });
+        $oldChannel->expects($this->once())
+            ->method('wait')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPChannelClosedException('Channel closed'));
+
+        $newChannel->method('getChannelId')->willReturn(2);
+        $newChannel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($newChannel) {
+            $newChannel->callbacks[$tag] = $cb;
+        });
+        $newChannel->expects($this->once())->method('basic_cancel');
+        $newChannel->expects($this->never())->method('wait');
+
+        $connection->expects($this->exactly(2))
+            ->method('channel')
+            ->willReturnOnConsecutiveCalls($oldChannel, $newChannel);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->method('acquire_wait')->willReturn(true);
+        $semaphore->method('getHeartbeatInterval')->willReturn(100);
+        $semaphore->expects($this->once())->method('heartbeat');
+        $semaphore->method('isSlotLost')->willReturn(true);
+        $semaphore->expects($this->never())->method('release');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createMock(Logger::class), false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setIdleTimeout(60);
+        // 设置较大 reconnectDelay=5，若未跳过 sleep 则耗时必然 >= 5s
+        $consumer->setReconnectDelay(5);
+
+        $start = microtime(true);
+        $exitCode = $consumer->consume();
+        $elapsed = microtime(true) - $start;
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $exitCode);
+        $this->assertLessThan(1.0, $elapsed, '名额丢失后通道重建应提前返回，跳过 sleep($delay)');
+    }
+
+    /**
+     * 回归测试：on_lost=exit 触发 safeStopConsuming() 时即使 basic_cancel() 抛异常，仍能优雅退出不崩溃
+     */
+    public function testSlotLostExitToleratesBasicCancelException()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $channel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($channel) {
+            $channel->callbacks[$tag] = $cb;
+        });
+        $channel->expects($this->once())
+            ->method('basic_cancel')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPConnectionClosedException('Connection lost during cancel'));
+        $channel->expects($this->once())
+            ->method('wait')
+            ->willReturn(null);
+        $connection->method('channel')->willReturn($channel);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->method('acquire_wait')->willReturn(true);
+        $semaphore->method('getHeartbeatInterval')->willReturn(100);
+        $semaphore->expects($this->once())->method('heartbeat');
+        $semaphore->method('isSlotLost')->willReturn(true);
+        $semaphore->expects($this->never())->method('release');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createMock(Logger::class), false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setIdleTimeout(60);
+
+        $exitCode = $consumer->consume();
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $exitCode);
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'consumingStarted'));
+    }
+
+    /**
+     * 端到端联动测试：Consumer 挂载真实 ZsetSemaphore 实例，
+     * acquire 成功后在消费心跳中返回 0（名额丢失），验证 ZsetSemaphore 写红字+Yii::error 且 Consumer 优雅退出
+     */
+    public function testConsumeEndToEndWithRealZsetSemaphoreOnSlotLost()
+    {
+        $redis = $this->getMockBuilder(\yii\redis\Connection::class)
+            ->setMethods(['getIsActive', '__call'])
+            ->getMock();
+        $redis->method('getIsActive')->willReturn(true);
+        // 第 1 次 eval 是 acquire() -> 返回 1；第 2 次 eval 是 heartbeat() -> 返回 0（名额丢失）；不应有第 3 次（release）
+        $redis->expects($this->exactly(2))
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willReturnOnConsecutiveCalls(1, 0);
+
+        $logger = $this->getMockBuilder(Logger::class)
+            ->setMethods(['printInfo', 'logDebug'])
+            ->getMock();
+        $logger->options = [
+            'log' => false,
+            'category' => 'rabbitmq.e2e',
+            'print_console' => true,
+            'system_memory' => false,
+        ];
+        $logger->expects($this->once())
+            ->method('printInfo')
+            ->with($this->stringContains('test:e2e:slot-lost'), $this->identicalTo(\yii\helpers\Console::FG_RED));
+
+        $semaphore = new \mikemadisonweb\rabbitmq\components\semaphore\ZsetSemaphore(
+            $redis,
+            'test:e2e:slot-lost',
+            1,
+            $logger,
+            30,
+            1
+        );
+
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel', 'close'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_consume', 'basic_cancel', 'wait', 'getChannelId', 'close'])
+            ->getMock();
+        $channel->method('getChannelId')->willReturn(1);
+        $channel->method('basic_consume')->willReturnCallback(function ($queue, $tag, $nl, $na, $ex, $nw, $cb) use ($channel) {
+            $channel->callbacks[$tag] = $cb;
+        });
+        $channel->expects($this->once())->method('basic_cancel');
+        $channel->expects($this->once())
+            ->method('wait')
+            ->willReturnCallback(function () use ($semaphore) {
+                // 模拟单条长耗时消息执行超过了心跳节流窗口（ttl/3=10s）
+                $this->setInaccessibleProperty($semaphore, 'lastHeartbeatAt', time() - 20);
+            });
+        $connection->method('channel')->willReturn($channel);
+
+        $yiiLogger = \Yii::getLogger();
+        $yiiLogger->messages = [];
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $logger, false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->setIdleTimeout(60);
+
+        $exitCode = $consumer->consume();
+
+        $this->assertSame(Controller::EXIT_CODE_NORMAL, $exitCode);
+        $this->assertTrue($semaphore->isSlotLost());
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'));
+
+        $matchedErrors = array_filter($yiiLogger->messages, function ($item) {
+            return $item[1] === \yii\log\Logger::LEVEL_ERROR
+                && $item[2] === 'rabbitmq.e2e'
+                && is_string($item[0])
+                && strpos($item[0], 'test:e2e:slot-lost') !== false;
+        });
+        $this->assertCount(1, $matchedErrors, '端到端名额丢失应记录 1 条 Yii::error');
+    }
+
+    /**
+     * 回归测试：stopDaemon() 中 basic_cancel() 与 semaphore->release() 同时抛异常时，
+     * 信号处理器依然安全完成不崩溃，且状态全部复位
+     */
+    public function testStopDaemonHandlesBothStopConsumingAndReleaseExceptions()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_cancel'])
+            ->getMock();
+        $channel->expects($this->once())
+            ->method('basic_cancel')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPConnectionClosedException('AMQP disconnected'));
+        $connection->method('channel')->willReturn($channel);
+
+        $semaphore = $this->createMock(Semaphore::class);
+        $semaphore->expects($this->once())
+            ->method('release')
+            ->willThrowException(new \RuntimeException('Redis also down'));
+
+        $logger = $this->createMock(Logger::class);
+        $logger->expects($this->once())->method('printInfo');
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $logger, false, $semaphore);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->getChannel();
+        $this->setInaccessibleProperty($consumer, 'consumingStarted', true);
+        $this->setInaccessibleProperty($consumer, 'semaphoreAcquired', true);
+
+        $consumer->stopDaemon();
+
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'consumingStarted'));
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'semaphoreAcquired'));
+    }
+
+    /**
+     * 回归测试：直接调用 stopConsuming() 时若 basic_cancel() 抛异常，finally 块仍需复位 consumingStarted
+     */
+    public function testStopConsumingDirectCallResetsConsumingStartedOnException()
+    {
+        $connection = $this->getMockBuilder(AMQPLazyConnection::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['channel'])
+            ->getMock();
+        $channel = $this->getMockBuilder(AMQPChannel::class)
+            ->disableOriginalConstructor()
+            ->setMethods(['basic_cancel'])
+            ->getMock();
+        $channel->expects($this->once())
+            ->method('basic_cancel')
+            ->willThrowException(new \PhpAmqpLib\Exception\AMQPConnectionClosedException('Closed'));
+        $connection->method('channel')->willReturn($channel);
+
+        $consumer = new Consumer($connection, $this->createMock(Routing::class), $this->createMock(Logger::class), false);
+        $consumer->setQueues(['queue' => 'callback']);
+        $consumer->getChannel();
+        $this->setInaccessibleProperty($consumer, 'consumingStarted', true);
+
+        try {
+            $consumer->stopConsuming();
+            $this->fail('直接调用 stopConsuming() 应继续向外抛出取消异常');
+        } catch (\PhpAmqpLib\Exception\AMQPConnectionClosedException $e) {
+            // 预期
+        }
+
+        $this->assertFalse($this->getInaccessibleProperty($consumer, 'consumingStarted'), 'finally 应已复位 consumingStarted');
+        // 再次调用应为 no-op（basic_cancel expects once）
+        $consumer->stopConsuming();
+    }
 }

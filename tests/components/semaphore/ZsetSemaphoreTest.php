@@ -273,6 +273,8 @@ class ZsetSemaphoreTest extends TestCase
                 // heartbeat 的参数是 token + ttl，没有 limit：args[0]=lua, args[1]=numKeys, args[2]=key, args[3]=token, args[4]=ttl
                 return is_string($args[0]) &&
                        strpos($args[0], 'ZSCORE') !== false && // 仅当 token 仍有效时续期
+                       strpos($args[0], 'tonumber(score) <= now') !== false && // 已过期 token 不可静默复活
+                       strpos($args[0], 'ZREM') !== false && // 清理已过期残留 token
                        strpos($args[0], 'ZADD') !== false &&
                        strpos($args[0], 'EXPIRE') !== false &&
                        strpos($args[0], "redis.call('TIME'") !== false &&
@@ -310,6 +312,112 @@ class ZsetSemaphoreTest extends TestCase
         $semaphore->heartbeat();
     }
 
+    /**
+     * 名额丢失时：标记 slotLost=true、输出红色告警并同步写入 Yii::error（使用 logger 配置的 category）
+     */
+    public function testHeartbeatLossLogsYiiErrorAndTracksSlotLostState()
+    {
+        $redis = $this->createRedisMock();
+        $redis->expects($this->exactly(3))
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willReturnOnConsecutiveCalls(0, 1, 1);
+
+        $logger = $this->createMockLogger();
+        $logger->options = [
+            'log' => false, // 即使普通消息日志关闭，名额丢失错误日志也应写入 Yii::error
+            'category' => 'rabbitmq.semaphore',
+            'print_console' => true,
+            'system_memory' => false,
+        ];
+        $logger->expects($this->once())
+            ->method('printInfo')
+            ->with($this->stringContains('已丢失'), $this->identicalTo(Console::FG_RED));
+
+        $yiiLogger = \Yii::getLogger();
+        $yiiLogger->messages = [];
+
+        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600, 60, $logger);
+        $this->assertFalse($semaphore->isSlotLost());
+
+        // 1. 心跳返回 0（如 token 仍在 ZSET 中但 score <= now 或已被清理）：标记丢失并写 Yii::error
+        $semaphore->heartbeat();
+        $this->assertTrue($semaphore->isSlotLost(), '名额丢失后 isSlotLost() 应为 true');
+
+        $errorMessages = array_values(array_filter($yiiLogger->messages, function ($item) {
+            return $item[1] === \yii\log\Logger::LEVEL_ERROR
+                && $item[2] === 'rabbitmq.semaphore'
+                && is_string($item[0])
+                && strpos($item[0], '已丢失') !== false
+                && strpos($item[0], 'test:key') !== false;
+        }));
+        $this->assertCount(1, $errorMessages, '名额丢失应写入一条 Yii::error 日志');
+
+        // 2. 重新 acquire 成功后复位 slotLost
+        $this->assertTrue($semaphore->acquire());
+        $this->assertFalse($semaphore->isSlotLost(), 'acquire 成功后 isSlotLost() 应复位为 false');
+
+        // 3. release 后保持 slotLost=false
+        $semaphore->release();
+        $this->assertFalse($semaphore->isSlotLost());
+    }
+
+    /**
+     * 模拟 token 仍在 ZSET 中但 score <= now 的场景：
+     * 校验 heartbeat Lua 脚本具备过期判断且不会续期，同时触发丢失路径、告警与 slotLost 标记
+     */
+    public function testHeartbeatDoesNotReviveExpiredTokenStillInZset()
+    {
+        $now = time();
+        $zset = [];
+
+        $redis = $this->createRedisMock();
+        $semaphore = $this->createSemaphore($redis, 'test:expired', 1, 60, 10, $logger = $this->createMockLogger());
+        $token = $this->getInaccessibleProperty($semaphore, 'token');
+        // token 仍在 ZSET 中，但 score <= now（模拟无人调用 acquire() 清理过期成员）
+        $zset[$token] = $now - 5;
+
+        $redis->expects($this->once())
+            ->method('__call')
+            ->with('eval', $this->callback(function ($args) use ($token) {
+                $lua = $args[0];
+                return strpos($lua, "local score = redis.call('ZSCORE', key, token)") !== false
+                    && strpos($lua, 'tonumber(score) <= now') !== false
+                    && $args[2] === 'test:expired'
+                    && $args[3] === $token;
+            }))
+            ->willReturnCallback(function ($cmd, $args) use (&$zset, $now) {
+                // 按 Lua 脚本逻辑执行：score <= now 时移除过期成员并返回 0，不执行 ZADD 续期
+                $member = $args[3];
+                if (!isset($zset[$member]) || $zset[$member] <= $now) {
+                    unset($zset[$member]);
+                    return 0;
+                }
+                $zset[$member] = $now + $args[4];
+                return 1;
+            });
+
+        $logger->expects($this->once())
+            ->method('printInfo')
+            ->with($this->stringContains('test:expired'), $this->identicalTo(Console::FG_RED));
+
+        $yiiLogger = \Yii::getLogger();
+        $yiiLogger->messages = [];
+
+        $semaphore->heartbeat();
+
+        $this->assertTrue($semaphore->isSlotLost(), '已过期 token 不可复活，应判定为名额丢失');
+        $this->assertArrayNotHasKey($token, $zset, '已过期 token 应被清理而非续期复活');
+        $hasYiiError = false;
+        foreach ($yiiLogger->messages as $msg) {
+            if ($msg[1] === \yii\log\Logger::LEVEL_ERROR && is_string($msg[0]) && strpos($msg[0], 'test:expired') !== false) {
+                $hasYiiError = true;
+                break;
+            }
+        }
+        $this->assertTrue($hasYiiError, '名额丢失时应写入 Yii::error');
+    }
+
     public function testHeartbeatSuccessDoesNotWarn()
     {
         $redis = $this->createRedisMock();
@@ -340,6 +448,9 @@ class ZsetSemaphoreTest extends TestCase
         $logger->expects($this->exactly(2))
             ->method('printInfo');
 
+        $yiiLogger = \Yii::getLogger();
+        $yiiLogger->messages = [];
+
         $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600, 60, $logger); // interval=200
 
         // 第 1 次：首次丢失，立即告警
@@ -353,6 +464,42 @@ class ZsetSemaphoreTest extends TestCase
         $this->setInaccessibleProperty($semaphore, 'lastHeartbeatAt', time() - 300);
         $this->setInaccessibleProperty($semaphore, 'lastLostWarningAt', time() - 300);
         $semaphore->heartbeat();
+
+        // Yii::error 同样被节流为 2 次，且 logger->options 未设置时回退到默认 category 'application'
+        $errorMessages = array_values(array_filter($yiiLogger->messages, function ($item) {
+            return $item[1] === \yii\log\Logger::LEVEL_ERROR
+                && $item[2] === 'application'
+                && is_string($item[0])
+                && strpos($item[0], 'test:key') !== false;
+        }));
+        $this->assertCount(2, $errorMessages, 'Yii::error 告警应同样受独立时钟节流为 2 次并回退默认 category');
+    }
+
+    /**
+     * slotLost 状态复位路径：丢失后直接 release()，以及后续 heartbeat() 返回 1，均应复位 slotLost=false
+     */
+    public function testSlotLostResetByDirectReleaseAndSuccessfulHeartbeat()
+    {
+        $redis = $this->createRedisMock();
+        $redis->expects($this->exactly(4))
+            ->method('__call')
+            ->with('eval', $this->anything())
+            ->willReturnOnConsecutiveCalls(0, 0, 0, 1);
+
+        $semaphore = $this->createSemaphore($redis, 'test:key', 10, 600, 60, $this->createMockLogger());
+
+        // 路径 1：heartbeat 丢失 -> 直接 release() 复位 slotLost
+        $semaphore->heartbeat();
+        $this->assertTrue($semaphore->isSlotLost());
+        $semaphore->release();
+        $this->assertFalse($semaphore->isSlotLost(), '直接 release() 应将 slotLost 复位为 false');
+
+        // 路径 2：heartbeat 丢失 -> 下次 heartbeat 返回 1 复位 slotLost
+        $semaphore->heartbeat();
+        $this->assertTrue($semaphore->isSlotLost());
+        $this->setInaccessibleProperty($semaphore, 'lastHeartbeatAt', time() - 300);
+        $semaphore->heartbeat();
+        $this->assertFalse($semaphore->isSlotLost(), 'heartbeat() 返回 1 应将 slotLost 复位为 false');
     }
 
     /**

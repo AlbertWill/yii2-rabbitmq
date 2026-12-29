@@ -69,6 +69,9 @@ class Consumer extends BaseRabbitMQ
     /** @var bool 是否已获取信号量 */
     private $semaphoreAcquired = false;
 
+    /** @var string 信号量名额丢失后的处理策略（Semaphore::ON_LOST_EXIT / Semaphore::ON_LOST_CONTINUE） */
+    protected $semaphoreOnLost = Semaphore::ON_LOST_EXIT;
+
     /** @var bool 是否已启动消费（已调用 startConsuming） */
     private $consumingStarted = false;
 
@@ -272,6 +275,34 @@ class Consumer extends BaseRabbitMQ
     }
 
     /**
+     * @return string
+     */
+    public function getSemaphoreOnLost(): string
+    {
+        return $this->semaphoreOnLost;
+    }
+
+    /**
+     * 设置信号量名额丢失后的处理策略
+     *
+     * @param string $onLost Semaphore::ON_LOST_EXIT 或 Semaphore::ON_LOST_CONTINUE
+     */
+    public function setSemaphoreOnLost(string $onLost): void
+    {
+        if (!in_array($onLost, Semaphore::VALID_ON_LOST_POLICIES, true)) {
+            throw new \InvalidArgumentException(
+                sprintf(
+                    'Invalid semaphore on_lost policy `%s`. Allowed values: %s.',
+                    $onLost,
+                    implode(', ', Semaphore::VALID_ON_LOST_POLICIES)
+                )
+            );
+        }
+
+        $this->semaphoreOnLost = $onLost;
+    }
+
+    /**
      * Consume designated number of messages (0 means infinite)
      *
      * 信号量生命周期说明：
@@ -344,12 +375,27 @@ class Consumer extends BaseRabbitMQ
             return;
         }
 
-        foreach ($this->queues as $name => $options)
-        {
-            $this->getChannel()->basic_cancel($this->getConsumerTag($name), false, true);
+        try {
+            foreach ($this->queues as $name => $options)
+            {
+                $this->getChannel()->basic_cancel($this->getConsumerTag($name), false, true);
+            }
+        } finally {
+            $this->consumingStarted = false;
         }
+    }
 
-        $this->consumingStarted = false;
+    /**
+     * 安全停止消费（取消订阅），忽略连接已断开等异常并确保 consumingStarted 复位
+     */
+    private function safeStopConsuming(): void
+    {
+        try {
+            $this->stopConsuming();
+        } catch (\Throwable $e) {
+            $this->consumingStarted = false;
+            $this->logger->logDebug("停止消费（取消订阅）时发生异常，已忽略: {$e->getMessage()}");
+        }
     }
 
     /**
@@ -359,8 +405,8 @@ class Consumer extends BaseRabbitMQ
     public function stopDaemon()
     {
         $this->forceStop = true;
-        // 取消订阅
-        $this->stopConsuming();
+        // 取消订阅（连接已断开时忽略异常，保证 releaseSemaphore() 必定执行且不再触发二次取消）
+        $this->safeStopConsuming();
         // 释放信号量
         $this->releaseSemaphore();
 
@@ -687,6 +733,9 @@ class Consumer extends BaseRabbitMQ
 
             // 通道重建成功后刷新信号量 TTL（虽然通道重建通常很快，但为保险起见）
             $this->heartbeatSemaphore();
+            if ($this->forceStop) {
+                return;
+            }
 
             // 通道重建成功后休眠一段时间，因为setup()不抛出异常不代表通道重建成功
             $delay = $this->reconnectDelay > 0 ? $this->reconnectDelay : 2;
@@ -886,7 +935,7 @@ class Consumer extends BaseRabbitMQ
     /**
      * 心跳刷新信号量 TTL
      * 在 wait() 超时或正常返回后调用，防止长时间无消息时信号量过期
-     * 心跳失败不影响主流程，只记录日志
+     * 心跳失败不影响主流程；若检测到名额已丢失且策略为 exit，则优雅停止消费等待重启重新抢占
      */
     private function heartbeatSemaphore(): void
     {
@@ -898,6 +947,15 @@ class Consumer extends BaseRabbitMQ
             $this->semaphore->heartbeat();
         } catch (\Exception $e) {
             // 心跳失败不影响主流程，继续执行
+            return;
+        }
+
+        if ($this->semaphore->isSlotLost() && $this->semaphoreOnLost === Semaphore::ON_LOST_EXIT) {
+            // 名额已丢失：不再持有有效名额，立即停止消费并置 forceStop，由进程管理器重启后重新抢占
+            $this->semaphoreAcquired = false;
+            $this->forceStop = true;
+            $this->safeStopConsuming();
+            $this->logger->logDebug('[Semaphore] 检测到名额已丢失，已按 on_lost=exit 策略停止消费');
         }
     }
 

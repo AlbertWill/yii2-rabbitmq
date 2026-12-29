@@ -119,6 +119,7 @@ class Configuration extends Component
                     'limit' => null,//如果使用信号量控制，则这个值必须为正整数
                     'ttl' => null,//过期时间（秒）
                     'acquire_sleep' => null,//获取信号量失败时的等待间隔时间（秒）
+                    'on_lost' => null,//名额丢失策略：'exit'（优雅退出重抢）或 'continue'（仅告警继续）
                 ],
                 'deserializer' => 'unserialize',
                 'systemd' => [
@@ -139,6 +140,7 @@ class Configuration extends Component
             'limit'=>-1,//默认值-1代表不使用信号量控制
             'ttl'=>300,//默认值300秒
             'acquire_sleep'=>30,//获取信号量失败时的等待间隔时间（秒），详情参考README.md
+            'on_lost'=>Semaphore::ON_LOST_EXIT,//名额丢失策略：默认优雅退出消费循环，交由进程管理器重启重新抢占
         ]
     ];
 
@@ -334,6 +336,13 @@ class Configuration extends Component
                 throw new InvalidConfigException("Semaphore option `acquire_sleep` should be a positive integer (>= 1).");
             }
         }
+
+        if (isset($this->semaphore['on_lost']) && $this->semaphore['on_lost'] !== null) {
+            if (!is_string($this->semaphore['on_lost']) || !in_array($this->semaphore['on_lost'], Semaphore::VALID_ON_LOST_POLICIES, true)) {
+                $allowed = implode(', ', Semaphore::VALID_ON_LOST_POLICIES);
+                throw new InvalidConfigException("Semaphore option `on_lost` should be one of: {$allowed}.");
+            }
+        }
     }
 
     /**
@@ -492,8 +501,8 @@ class Configuration extends Component
                     throw new InvalidConfigException("Consumer `{$consumer['name']}` option `semaphore` should be of type array.");
                 }
 
-                // 验证允许的字段（只允许 type、limit、ttl、acquire_sleep，不允许 redis_component_name）
-                $allowedSemaphoreFields = ['type', 'limit', 'ttl', 'acquire_sleep'];
+                // 验证允许的字段（只允许 type、limit、ttl、acquire_sleep、on_lost，不允许 redis_component_name）
+                $allowedSemaphoreFields = ['type', 'limit', 'ttl', 'acquire_sleep', 'on_lost'];
                 $undeclaredFields = array_diff_key($consumer['semaphore'], array_flip($allowedSemaphoreFields));
                 if (!empty($undeclaredFields)) {
                     $asString = json_encode($undeclaredFields);
@@ -528,6 +537,13 @@ class Configuration extends Component
                 if (isset($consumer['semaphore']['acquire_sleep']) && $consumer['semaphore']['acquire_sleep'] !== null) {
                     if (!is_int($consumer['semaphore']['acquire_sleep']) || $consumer['semaphore']['acquire_sleep'] < 1) {
                         throw new InvalidConfigException("Consumer `{$consumer['name']}` semaphore option `acquire_sleep` should be a positive integer (>= 1).");
+                    }
+                }
+
+                if (isset($consumer['semaphore']['on_lost']) && $consumer['semaphore']['on_lost'] !== null) {
+                    if (!is_string($consumer['semaphore']['on_lost']) || !in_array($consumer['semaphore']['on_lost'], Semaphore::VALID_ON_LOST_POLICIES, true)) {
+                        $allowed = implode(', ', Semaphore::VALID_ON_LOST_POLICIES);
+                        throw new InvalidConfigException("Consumer `{$consumer['name']}` semaphore option `on_lost` should be one of: {$allowed}.");
                     }
                 }
             }

@@ -435,6 +435,7 @@ Read this before upgrading a deployment that ran the old (`HashSemaphore`, Redis
 | `limit` | int | `-1` | Maximum concurrent consumer instances. When `<= 0`, semaphore is disabled |
 | `ttl` | int | `300` | Time-to-live in seconds. For `ZsetSemaphore` it must be at least 1.5× the maximum processing time of a single message (no heartbeat while a callback runs, and the last one may be up to `ttl/3` old) — about 200s per message with the default |
 | `acquire_sleep` | int | `30` | Sleep interval (seconds) when semaphore acquisition fails. Minimum value is 1 |
+| `on_lost` | string | `'exit'` | Policy when a consumer detects its semaphore slot was lost (expired/reclaimed): `'exit'` (`Semaphore::ON_LOST_EXIT`) gracefully stops consuming so Supervisor/systemd/K8s can restart and re-acquire a slot; `'continue'` (`Semaphore::ON_LOST_CONTINUE`) logs an error (`Yii::error` + red console warning) and keeps consuming |
 
 **Semaphore Key Format:**
 The semaphore key is automatically generated as: `rabbitmq:semaphore:{app_id}:{consumer_name}` to avoid conflicts between different projects and consumers.
@@ -612,6 +613,7 @@ $rabbitmq_defaults = [
                     'limit' => null,             // Semaphore limit (must be positive integer if used)
                     'ttl' => null,               // Semaphore TTL in seconds
                     'acquire_sleep' => null,     // Sleep interval when acquisition fails in seconds
+                    'on_lost' => null,           // Slot-lost policy: 'exit' or 'continue'
                 ],
             ],
         ],
@@ -627,6 +629,7 @@ $rabbitmq_defaults = [
             'limit' => -1,                       // Default limit (-1 means disabled)
             'ttl' => 300,                        // Default TTL in seconds
             'acquire_sleep' => 30,               // Default sleep interval in seconds
+            'on_lost' => Semaphore::ON_LOST_EXIT,// Slot-lost policy: 'exit' or 'continue'
         ],
     ];
 ```

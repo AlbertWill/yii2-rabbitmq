@@ -111,6 +111,8 @@ class ConfigurationTest extends TestCase
             ['Semaphore acquire_sleep is not a positive integer', array_merge($required, ['semaphore' => ['acquire_sleep' => -1]]), InvalidConfigException::class],
             ['Semaphore acquire_sleep is not a positive integer (zero)', array_merge($required, ['semaphore' => ['acquire_sleep' => 0]]), InvalidConfigException::class],
             ['Semaphore acquire_sleep is not an integer', array_merge($required, ['semaphore' => ['acquire_sleep' => 'not_int']]), InvalidConfigException::class],
+            ['Semaphore on_lost is not valid', array_merge($required, ['semaphore' => ['on_lost' => 'unknown']]), InvalidConfigException::class],
+            ['Semaphore on_lost is not a string', array_merge($required, ['semaphore' => ['on_lost' => 123]]), InvalidConfigException::class],
             // Consumer semaphore configuration tests
             ['Consumer semaphore is not an array', array_merge($required, ['consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => 'not_an_array']]]), InvalidConfigException::class],
             ['Consumer semaphore contains unknown option', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['unknown' => 'value']]]]), InvalidConfigException::class],
@@ -123,6 +125,8 @@ class ConfigurationTest extends TestCase
             ['Consumer semaphore acquire_sleep is not a positive integer', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['acquire_sleep' => -1]]]]), InvalidConfigException::class],
             ['Consumer semaphore acquire_sleep is not a positive integer (zero)', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['acquire_sleep' => 0]]]]), InvalidConfigException::class],
             ['Consumer semaphore acquire_sleep is not an integer', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['acquire_sleep' => 'not_int']]]]), InvalidConfigException::class],
+            ['Consumer semaphore on_lost is not valid', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['on_lost' => 'unknown']]]]), InvalidConfigException::class],
+            ['Consumer semaphore on_lost is not a string', array_merge($required, ['queues' => [['name' => 'queue']], 'consumers' => [['name' => 'smth', 'callbacks' => ['queue' => 'callback'], 'semaphore' => ['on_lost' => true]]]]), InvalidConfigException::class],
             ['SSL connection type must be AMQPSSLConnection', array_merge($required, ['connections' => [['host' => 'localhost', 'ssl_context' => ['verify_peer' => true], 'type' => \mikemadisonweb\rabbitmq\components\NamedConnection::class]]]), InvalidConfigException::class],
             ['SSL connection type must be set', array_merge($required, ['connections' => [['host' => 'localhost', 'ssl_context' => ['verify_peer' => true]]]]), InvalidConfigException::class],
         ];
@@ -189,6 +193,7 @@ class ConfigurationTest extends TestCase
                         'limit' => 10,
                         'ttl' => 300,
                         'acquire_sleep' => 60,
+                        'on_lost' => \mikemadisonweb\rabbitmq\components\semaphore\Semaphore::ON_LOST_CONTINUE,
                     ],
                 ],
             ],
@@ -200,6 +205,7 @@ class ConfigurationTest extends TestCase
         $this->assertEquals(10, $config->semaphore['limit']);
         $this->assertEquals(300, $config->semaphore['ttl']);
         $this->assertEquals(60, $config->semaphore['acquire_sleep']);
+        $this->assertEquals(\mikemadisonweb\rabbitmq\components\semaphore\Semaphore::ON_LOST_CONTINUE, $config->semaphore['on_lost']);
     }
 
     public function testValidConsumerSemaphoreConfig()
@@ -229,6 +235,7 @@ class ConfigurationTest extends TestCase
                                 'limit' => 5,
                                 'ttl' => 600,
                                 'acquire_sleep' => 30,
+                                'on_lost' => \mikemadisonweb\rabbitmq\components\semaphore\Semaphore::ON_LOST_CONTINUE,
                             ],
                         ],
                     ],
@@ -242,5 +249,22 @@ class ConfigurationTest extends TestCase
         $this->assertEquals(5, $consumer['semaphore']['limit']);
         $this->assertEquals(600, $consumer['semaphore']['ttl']);
         $this->assertEquals(30, $consumer['semaphore']['acquire_sleep']);
+        $this->assertEquals(\mikemadisonweb\rabbitmq\components\semaphore\Semaphore::ON_LOST_CONTINUE, $consumer['semaphore']['on_lost']);
+    }
+
+    public function testDefaultSemaphoreOnLostIsExit()
+    {
+        $this->mockApplication([
+            'components' => [
+                'rabbitmq' => [
+                    'class' => Configuration::class,
+                    'connections' => [
+                        ['host' => 'localhost'],
+                    ],
+                ],
+            ],
+        ]);
+        $config = \Yii::$app->rabbitmq->getConfig();
+        $this->assertSame(\mikemadisonweb\rabbitmq\components\semaphore\Semaphore::ON_LOST_EXIT, $config->semaphore['on_lost']);
     }
 }

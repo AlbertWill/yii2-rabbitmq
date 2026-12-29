@@ -617,5 +617,97 @@ class IntegrationSemaphoreTest extends TestCase
         $semaphoreB->release();
         $semaphoreC->release();
     }
+
+    /**
+     * 回归测试：token 仍在 ZSET 中但 score <= now（期间无人调用 acquire 清理）时，
+     * heartbeat() 不得将其静默复活，应判定为名额丢失、清理过期成员并触发告警（真实 Redis）
+     */
+    public function testZsetSemaphoreHeartbeatDoesNotReviveExpiredToken()
+    {
+        $key = $this->generateTestKey('test:semaphore:zset:expired-heartbeat');
+        $ttl = 2; // key 兜底 EXPIRE = ttl*2 = 4 秒
+
+        $logger = $this->getMockBuilder(\mikemadisonweb\rabbitmq\components\Logger::class)
+            ->setMethods(['printInfo'])
+            ->getMock();
+        $logger->options = [
+            'log' => false,
+            'category' => 'application',
+            'print_console' => true,
+            'system_memory' => false,
+        ];
+        $logger->expects($this->once())
+            ->method('printInfo')
+            ->with($this->stringContains('已丢失'), $this->identicalTo(\yii\helpers\Console::FG_RED));
+
+        $semaphore = new ZsetSemaphore(self::$redis, $key, 1, $logger, $ttl, 10);
+        $token = $this->getInaccessibleProperty($semaphore, 'token');
+
+        $this->assertTrue($semaphore->acquire(), '获取应该成功');
+
+        // 等待超过 ttl（2 秒）但小于 key 兜底 EXPIRE（4 秒），期间无人调用 acquire 清理
+        sleep(3);
+
+        // 前置确认：token 仍在 ZSET 中但已过期
+        $expiredScore = self::$redis->__call('zscore', [$key, $token]);
+        $this->assertNotNull($expiredScore, '前置条件：token 应仍在 ZSET 中（未到 key 兜底过期）');
+
+        $semaphore->heartbeat();
+
+        $this->assertTrue($semaphore->isSlotLost(), 'score <= now 时 heartbeat 应判定名额已丢失');
+        $this->assertNull(self::$redis->__call('zscore', [$key, $token]), '已过期 token 不应被续期复活，且应被清理');
+        $this->assertEquals(0, self::$redis->__call('exists', [$key]), '最后一个过期 token 清理后空 key 应被删除');
+    }
+
+    /**
+     * 回归测试：集合中同时存在已过期 token A 与仍有效的 token B 时，
+     * A 调用 heartbeat() 应只 ZREM 清理 A 且不续期，不得误删 key 或影响 B 的有效名额（真实 Redis）
+     */
+    public function testZsetSemaphoreHeartbeatExpiredTokenKeepsOtherLiveTokens()
+    {
+        $key = $this->generateTestKey('test:semaphore:zset:expired-keep-others');
+
+        $loggerA = $this->getMockBuilder(\mikemadisonweb\rabbitmq\components\Logger::class)
+            ->setMethods(['printInfo'])
+            ->getMock();
+        $loggerA->options = [
+            'log' => false,
+            'category' => 'application',
+            'print_console' => true,
+            'system_memory' => false,
+        ];
+        $loggerA->expects($this->once())
+            ->method('printInfo')
+            ->with($this->stringContains('已丢失'), $this->identicalTo(\yii\helpers\Console::FG_RED));
+
+        // A 的 ttl=2，B 的 ttl=60（B 在 A 尚未过期时获取，不会清理 A；随后 A 过期而 B 保持活跃）
+        $semaphoreA = new ZsetSemaphore(self::$redis, $key, 2, $loggerA, 2, 10);
+        $semaphoreB = $this->createZsetSemaphore(self::$redis, $key, 2, 60, 10);
+        $tokenA = $this->getInaccessibleProperty($semaphoreA, 'token');
+        $tokenB = $this->getInaccessibleProperty($semaphoreB, 'token');
+
+        $this->assertTrue($semaphoreA->acquire(), 'A 获取应该成功');
+        $this->assertTrue($semaphoreB->acquire(), 'B 获取应该成功');
+        $scoreBBefore = self::$redis->__call('zscore', [$key, $tokenB]);
+
+        // 等待超过 A 的 ttl（2 秒），期间无人调用 acquire 清理
+        sleep(3);
+
+        // 前置确认：A、B 均仍在 ZSET 中
+        $this->assertEquals(2, self::$redis->__call('zcard', [$key]), '前置条件：A、B 应都在 ZSET 中');
+        $this->assertNotNull(self::$redis->__call('zscore', [$key, $tokenA]));
+
+        // A 心跳检测到自己过期：清理 A，但不应 DEL key 也不应影响 B
+        $semaphoreA->heartbeat();
+
+        $this->assertTrue($semaphoreA->isSlotLost(), 'A 应判定名额已丢失');
+        $this->assertNull(self::$redis->__call('zscore', [$key, $tokenA]), 'A 的过期 token 应被 ZREM 清理');
+        $this->assertEquals(1, self::$redis->__call('exists', [$key]), '仍有其他活跃 token 时不得删除 key');
+        $this->assertEquals(1, self::$redis->__call('zcard', [$key]), 'ZSET 应仅保留活跃的 B');
+        $this->assertEquals($scoreBBefore, self::$redis->__call('zscore', [$key, $tokenB]), 'B 的 score 不应受影响');
+
+        // 清理 B
+        $semaphoreB->release();
+    }
 }
 

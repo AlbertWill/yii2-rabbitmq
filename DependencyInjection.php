@@ -163,6 +163,10 @@ class DependencyInjection implements BootstrapInterface
                 \Yii::$container->invoke([$consumer, 'setMaxReconnectAttempts'], [$options['max_reconnect_attempts']]);
                 \Yii::$container->invoke([$consumer, 'setReconnectDelay'], [$options['reconnect_delay']]);
                 \Yii::$container->invoke([$consumer, 'setDeserializer'], [$options['deserializer']]);
+                $semaphoreOnLost = $options['semaphore']['on_lost']
+                    ?? $config->semaphore['on_lost']
+                    ?? Semaphore::ON_LOST_EXIT;
+                \Yii::$container->invoke([$consumer, 'setSemaphoreOnLost'], [$semaphoreOnLost]);
 
                 return $consumer;
             });

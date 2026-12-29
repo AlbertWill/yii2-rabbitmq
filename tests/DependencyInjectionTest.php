@@ -886,4 +886,88 @@ class DependencyInjectionTest extends TestCase
         $this->assertArrayNotHasKey($queue1Name, $queues2, 'Routing2 should not have queue1');
     }
 
+    /**
+     * 测试 semaphore.on_lost 配置注入（全局配置生效 + consumer 级覆盖）
+     */
+    public function testSemaphoreOnLostPolicyInjection()
+    {
+        $callbackName = 'OnLostCallbackMock';
+        $this->getMockBuilder(ConsumerInterface::class)
+            ->setMockClassName($callbackName)
+            ->setMethods(['execute'])
+            ->getMock();
+
+        $this->loadExtension([
+            'components' => [
+                'rabbitmq' => [
+                    'class' => Configuration::class,
+                    'connections' => [
+                        ['host' => 'unreal'],
+                    ],
+                    'queues' => [
+                        ['name' => 'q-inherit'],
+                        ['name' => 'q-override'],
+                    ],
+                    'semaphore' => [
+                        'on_lost' => Semaphore::ON_LOST_CONTINUE,
+                    ],
+                    'consumers' => [
+                        [
+                            'name' => 'q-inherit',
+                            'callbacks' => ['q-inherit' => $callbackName],
+                        ],
+                        [
+                            'name' => 'q-override',
+                            'callbacks' => ['q-override' => $callbackName],
+                            'semaphore' => [
+                                'on_lost' => Semaphore::ON_LOST_EXIT,
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+
+        $consumerInherit = \Yii::$app->rabbitmq->getConsumer('q-inherit');
+        $consumerOverride = \Yii::$app->rabbitmq->getConsumer('q-override');
+
+        $this->assertSame(Semaphore::ON_LOST_CONTINUE, $consumerInherit->getSemaphoreOnLost());
+        $this->assertSame(Semaphore::ON_LOST_EXIT, $consumerOverride->getSemaphoreOnLost());
+    }
+
+    /**
+     * 测试未显式配置 semaphore.on_lost 时，Consumer 默认注入 Semaphore::ON_LOST_EXIT
+     */
+    public function testSemaphoreOnLostDefaultInjection()
+    {
+        $callbackName = 'OnLostDefaultCallbackMock';
+        $this->getMockBuilder(ConsumerInterface::class)
+            ->setMockClassName($callbackName)
+            ->setMethods(['execute'])
+            ->getMock();
+
+        $this->loadExtension([
+            'components' => [
+                'rabbitmq' => [
+                    'class' => Configuration::class,
+                    'connections' => [
+                        ['host' => 'unreal'],
+                    ],
+                    'queues' => [
+                        ['name' => 'q-default'],
+                    ],
+                    'consumers' => [
+                        [
+                            'name' => 'q-default',
+                            'callbacks' => ['q-default' => $callbackName],
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+
+        $consumer = \Yii::$app->rabbitmq->getConsumer('q-default');
+        $this->assertSame(Semaphore::ON_LOST_EXIT, $consumer->getSemaphoreOnLost());
+    }
+
 }
